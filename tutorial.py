@@ -13,6 +13,11 @@ WALK_TASKS = SLAVA_TASKS | {
     "подойти к парковке автомобилей",
     "войти в магазин '24/7'",
     "выйти из магазина '24/7'",
+    "выйти из магазина",
+    "купить аптечку",
+    "купить ремонтный набор",
+    "купить канистру с бензином",
+    "сдайте руду на ленту",
     "войти в шахту",
     "переодеться в рабочую форму",
     "уволиться с работы и сдать форму",
@@ -45,10 +50,13 @@ def walk_target(task, checkpoint, position, sync_state, frozen):
     return point
 
 
-def slava_marker(icons, labels):
+def slava_marker(icons, labels, position=None):
     """Find a unique server marker corroborated by the named NPC's 3D label."""
     matches = [label["position"] for label in labels
                if normalize(label["text"]) == "дядя слава подойдите для взаимодействия"]
+    if position is not None:
+        matches = [point for point in matches if math.dist(position, point) <= 40
+                   and abs(position[2] - point[2]) <= 4]
     if len(matches) != 1:
         return None
     candidates = []
@@ -70,7 +78,7 @@ def slava_marker(icons, labels):
 def slava_map_target(task, icons, labels, position, sync_state, frozen):
     if normalize(task) not in SLAVA_TASKS:
         return None
-    match = slava_marker(icons, labels)
+    match = slava_marker(icons, labels, position)
     if match is None:
         return None
     marker, label = match
@@ -81,9 +89,9 @@ def slava_map_target(task, icons, labels, position, sync_state, frozen):
 
 def slava_interaction_ready(task, icons, labels, position):
     """Conservative local readiness check, not a server interaction radius."""
-    if normalize(task) != "подойти к дяде славе":
+    if normalize(task) not in SLAVA_TASKS:
         return False
-    match = slava_marker(icons, labels)
+    match = slava_marker(icons, labels, position)
     if match is None:
         return False
     point = match[0]

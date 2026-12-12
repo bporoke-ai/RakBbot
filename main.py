@@ -20,6 +20,7 @@ import rakbot
 import registry
 from resources import MIB, memory_budget, launch_headroom
 from proxy_check import local_test, configured_test
+from story_log import story_infos, format_story_log
 
 
 def allowed(update):
@@ -480,7 +481,7 @@ async def begin_mode(update, context, mode):
         return
     if mode == "levelup":
         context.user_data.update(step="lvl_endpoint", mode="levelup")
-        await show_screen(update, "⬆️ Level UP\n\nБоты (до 10 аккаунтов) зайдут на сервер и каждые 10 минут будут идти 2 секунды, чтобы набирать игровое время и не вылетать по AFK. Статистика из /mm пишется в account.json каждого аккаунта.\n\nШаг 1/2. Введите IP:порт сервера (например, 80.66.82.51:5125):", reply_markup=keyboard([[("↩ Отмена", "menu")]]))
+        await show_screen(update, "⬆️ Level UP\n\nДо 10 аккаунтов. Выберите сюжет Дяди Славы или обычный Level UP.\n\nШаг 1/3. Введите IP:порт сервера (например, 80.66.82.51:5125):", reply_markup=keyboard([[("↩ Отмена", "menu")]]))
         return
     if mode == "existing":
         context.user_data.update(step="ip", mode=mode, count=1, accounts=[])
@@ -835,14 +836,19 @@ def parse_endpoint(value):
     return str(ip), int(port)
 
 
-def parse_levelup_accounts(text, limit):
-    """Строки «Nick_Surname пароль» (пароль «-» — аккаунта ещё нет). Возвращает (список, ошибка)."""
+def parse_levelup_accounts(text, limit, default_story=False):
+    """Строки «Nick_Surname пароль [| сюжет / без сюжета]». Возвращает (список, ошибка)."""
     accounts, seen = [], set()
     for number, line in enumerate((ln.strip() for ln in text.splitlines()), 1):
         if not line:
             continue
         nick, _, password = line.partition(" ")
         password = password.strip()
+        story = bool(default_story)
+        match = re.search(r"\s+\|\s*(сюжет|без сюжета)\s*$", password, re.IGNORECASE)
+        if match:
+            story = match.group(1).casefold() == "сюжет"
+            password = password[:match.start()].strip()
         if len(nick) > 20 or not re.fullmatch(r"[A-Za-z]+_[A-Za-z]+", nick):
             return None, f"Строка {number}: ник должен быть в формате Nick_Surname (латиница, до 20 символов)."
         if not password or len(password) > 128:
@@ -850,7 +856,7 @@ def parse_levelup_accounts(text, limit):
         if nick.casefold() in seen:
             return None, f"Строка {number}: ник {nick} указан дважды."
         seen.add(nick.casefold())
-        accounts.append((nick, None if password == "-" else password))
+        accounts.append((nick, None if password == "-" else password, story))
     if not accounts:
         return None, "Не нашёл ни одного аккаунта."
     if len(accounts) > limit:
@@ -863,11 +869,22 @@ async def receive_levelup_endpoint(update, context, value):
     if endpoint is None:
         await show_screen(update, "Формат: публичный IPv4:порт, например 80.66.82.51:5125. Попробуйте ещё раз:")
         return
+    context.user_data.update(ip=endpoint[0], port=endpoint[1], step="lvl_story")
+    await show_screen(update, "Шаг 2/3. Нужен ли сюжет Дяди Славы? Выбор можно переопределить для каждого аккаунта.",
+        reply_markup=keyboard([[("📚 С сюжетом", "lvl:story:on"), ("Без сюжета", "lvl:story:off")],
+                               [("↩ Отмена", "menu")]]))
+
+
+async def choose_levelup_story(update, context, enabled):
+    if context.user_data.get("step") != "lvl_story":
+        return
     limit = min(LEVELUP_MAX, max_bots())
-    context.user_data.update(ip=endpoint[0], port=endpoint[1], step="lvl_accounts")
+    context.user_data.update(step="lvl_accounts", lvl_story=enabled)
     await show_screen(update,
-        f"Шаг 2/2. Отправьте до {limit} аккаунтов одним сообщением, по одному в строке:\n\n"
-        "Nick_Surname пароль\nNick_Surname -\n\n"
+        f"Шаг 3/3. Отправьте до {limit} аккаунтов одним сообщением, по одному в строке:\n\n"
+        "Nick_Surname пароль | сюжет\nNick_Surname - | без сюжета\n\n"
+        "Суффикс необязателен: без него применяется выбранный режим.\n"
+        "Сюжет: без пропуска; неподдерживаемые этапы требуют ручного действия.\n"
         "«-» вместо пароля — аккаунта ещё нет, бот зарегистрирует его со случайным паролем.\n"
         "Сообщение с паролями будет удалено, но Telegram не является защищённым хранилищем паролей.",
         reply_markup=keyboard([[("↩ Отмена", "menu")]]))
@@ -879,7 +896,7 @@ async def receive_levelup_accounts(update, context):
         await update.effective_message.delete()
     except TelegramError:
         pass
-    accounts, error = parse_levelup_accounts(text, min(LEVELUP_MAX, max_bots()))
+    accounts, error = parse_levelup_accounts(text, min(LEVELUP_MAX, max_bots()), context.user_data.get("lvl_story", False))
     if error:
         await update.effective_chat.send_message(error + "\nОтправьте список ещё раз:")
         return
@@ -925,11 +942,14 @@ async def start_levelup(update, context, accounts):
     count = len(accounts)
     shared.update(batch_total=count, batch_attempted=count, stop_launch=False, reg=None)
     infos = {number: {"nick": nick, "restarts": 0, "started": time.time(), "online": False,
-                      "event": "ожидает запуска", "stop": False, "fatal": False}
-             for number, (nick, _) in enumerate(accounts, 1)}
-    shared["levelup"] = {"ip": ip, "port": port, "infos": infos, "accounts": [nick for nick, _ in accounts]}
-    markup = keyboard([[("📊 Статус ботов", "status"), ("📄 account.json", "lvl:file")],
-                       [("⏹ Остановить всех", "stop")]])
+                      "event": "ожидает запуска", "stop": False, "fatal": False, "story": story}
+             for number, (nick, _, story) in enumerate(accounts, 1)}
+    shared["levelup"] = {"batch": shared["batch"], "ip": ip, "port": port, "infos": infos, "accounts": [nick for nick, _, _ in accounts]}
+    rows = [[("📊 Статус ботов", "status"), ("📄 account.json", "lvl:file")]]
+    if story_infos(shared):
+        rows.append([("📋 ЛОГ", f"lvl:log:{shared['batch']}:open")])
+    rows.append([("⏹ Остановить всех", "stop")])
+    markup = keyboard(rows)
     progress = await update.effective_chat.send_message(
         f"⬆️ Level UP: запуск {count} бот(ов) на {ip}:{port}\n"
         f"Боты стартуют по очереди с паузой {LEVELUP_STAGGER} сек.", reply_markup=markup)
@@ -965,7 +985,11 @@ def levelup_board(shared, infos, ip, port):
             else:
                 nxt = "ждёт мир"
             level = stat_level(details)
-            text = f"прогулок {walker.get('walks', 0)}, {nxt}" + (f", ур. {level}" if level else "")
+            if info.get("story"):
+                text = "сюжет: " + str(details.get("tutorial_task") or "ожидает начало")[:100]
+                text += " [" + str(details.get("tutorial") or "ожидание") + "]"
+            else:
+                text = f"прогулок {walker.get('walks', 0)}, {nxt}" + (f", ур. {level}" if level else "")
         else:
             icon, text = "🟡", info["event"]
         extra = f" ↻{info['restarts']}" if info["restarts"] else ""
@@ -1001,7 +1025,7 @@ async def run_levelup_group(shared, chat, progress, markup, ip, port, accounts, 
 
     board_task = asyncio.create_task(board())
     try:
-        await asyncio.gather(*(one(n, nick, pw) for n, (nick, pw) in enumerate(accounts, 1)))
+        await asyncio.gather(*(one(n, nick, pw) for n, (nick, pw, _) in enumerate(accounts, 1)))
     finally:
         board_task.cancel()
         await publish()
@@ -1011,6 +1035,10 @@ def levelup_summary(entry, details):
     info = entry.get("levelup_info") or {}
     walker = details.get("levelup") or {}
     lines = ["⬆️ Level UP"]
+    if info.get("story"):
+        lines.append("Режим: сюжет Дяди Славы (без автопрогулок и переподключения)")
+        lines.extend(tutorial_summary(details, True).splitlines())
+        return "\n".join(lines)
     if walker.get("walking"):
         lines.append("Сейчас: 🚶 идёт (2 сек.)")
     elif walker.get("next_walk_in") is not None:
@@ -1074,7 +1102,7 @@ async def run_levelup(shared, chat, number, ip, port, nick, password, proxy, inf
             info["event"] = "подключение"
             try:
                 process, status = await asyncio.to_thread(
-                    rakbot.launch, ip, port, nick, mode, password, proxy, False, True, True)
+                    rakbot.launch, ip, port, nick, mode, password, proxy, bool(info.get("story")), not info.get("story"), True)
             except Exception as exc:
                 logging.getLogger(__name__).error("Level UP launch failed: %s", type(exc).__name__)
                 process = None
@@ -1084,7 +1112,7 @@ async def run_levelup(shared, chat, number, ip, port, nick, password, proxy, inf
             failure = {}
             if process is not None:
                 entry = {"process": process, "status": status, "nick": nick, "endpoint": f"{ip}:{port}",
-                         "proxy": bool(proxy), "tutorial_enabled": False, "levelup": True, "levelup_info": info}
+                         "proxy": bool(proxy), "tutorial_enabled": bool(info.get("story")), "levelup": True, "levelup_info": info}
                 entries[number] = entry
                 deadline = loop.time() + 90
                 while not levelup_halted(shared, info) and process.poll() is None:
@@ -1120,6 +1148,9 @@ async def run_levelup(shared, chat, number, ip, port, nick, password, proxy, inf
                 info["event"] = "остановлен"
                 return
             reason = str(failure.get("reason") or state)[:100]
+            if info.get("story"):
+                await fatal_stop("Сюжет: соединение завершено; автоматическое продолжение с контрольной точки запрещено.")
+                return
             fatal = None
             if state == "registration_required":
                 fatal = "аккаунт не зарегистрирован — запустите заново и вместо пароля укажите «-»"
@@ -1187,6 +1218,8 @@ async def status_command(update: Update, context: ContextTypes.DEFAULT_TYPE, pag
         navigation.append(("▶", f"status:page:{page + 1}"))
     if navigation:
         rows.append(navigation)
+    if story_infos(shared):
+        rows.append([("📋 ЛОГ", f"lvl:log:{shared['batch']}:open")])
     rows.append([("🔄 Обновить", f"status:page:{page}"), ("↩ Меню", "menu")])
     body = "📊 Статус ботов\n\n🌐 Подключения\n" + batch_summary(shared) + "\n\n📈 Ресурсы\n" + resource_summary(shared) + memory_summary(shared) + "\n\nВыберите бота для просмотра аккаунта и обучения."
     if last_page:
@@ -1198,6 +1231,8 @@ def bot_keyboard(context, number, entry):
     prefix = f"{context.bot_data['batch']}:{number}"
     rows = [[("🔄 Обновить", f"b:{prefix}:status"), ("📋 Логи", f"b:{prefix}:logs")],
             [("🎮 Управление", f"b:{prefix}:control")]]
+    if entry.get("levelup") and (entry.get("levelup_info") or {}).get("story"):
+        rows.append([("📋 ЛОГ", f"b:{prefix}:storylog")])
     if entry.get("tutorial_enabled"):
         rows.append([("📋 Этапы обучения", f"b:{prefix}:tutorial")])
     if entry["process"].poll() is None:
@@ -1246,6 +1281,7 @@ def tutorial_summary(details, enabled):
     task = details.get("tutorial_task")
     labels = {
         "waiting_quest": "⏳ Ожидание задания",
+        "start_required": "⛔ Нужен первый этап: подход к Дяде Славе",
         "waiting_checkpoint": "⏳ Поиск точки задания",
         "walk_started": "🚶 Движение запрошено",
         "interaction_requested": "⏳ Взаимодействие передано движку; ждём диалог NPC",
@@ -1271,7 +1307,17 @@ def tutorial_summary(details, enabled):
     lines = ["📚 Дядя Слава", "Автопрохождение: " + ("включено" if enabled else "выключено")]
     if task:
         lines.append("Задание: " + str(task)[:300])
+    progress = details.get("story_progress") or {}
+    if progress:
+        lines.append(f"Контроль этапов видео: {progress.get('stage', 0)}/{progress.get('total', 0)} (не процент прохождения)")
+        if progress.get("blocked"):
+            lines.append("⛔ " + str(progress["blocked"])[:250])
+        elif progress.get("unmapped"):
+            lines.append("⚠️ Неизвестный этап, автоматические действия приостановлены")
+
     lines.append("Этап: " + action)
+    if details.get("story_action_status"):
+        lines.append("Действие LevelUP: " + str(details["story_action_status"])[:250])
     trace = details.get("tutorial_trace") or []
     if enabled and trace:
         lines.append("Последнее событие: " + " ".join(str(trace[-1]).split())[:250])
@@ -1388,6 +1434,45 @@ def read_status(entry):
         return json.loads(entry["status"].read_text())
     except (OSError, ValueError, KeyError):
         return {}
+
+
+async def show_story_group_log(update, context, batch, refresh=False):
+    shared = context.bot_data
+    infos = story_infos(shared)
+    if batch != shared.get("batch") or not infos:
+        await update.effective_chat.send_message("ЛОГ недоступен: сюжетная группа не найдена или кнопка устарела.")
+        return
+    entries = shared.get("bots", {})
+    lines = ["📋 ЛОГ — Дядя Слава", "Обновлено: " + time.strftime("%H:%M:%S")]
+    rows = []
+    for number, info in infos.items():
+        entry = entries.get(number)
+        details = read_status(entry) if entry is not None else {}
+        alive = entry is not None and entry["process"].poll() is None
+        lines.append(format_story_log(number, info, details, alive, compact=True))
+        if entry is not None:
+            rows.append([(f"#{number} — подробно", f"b:{batch}:{number}:storylog")])
+    rows.append([("🔄 Обновить ЛОГ", f"lvl:log:{batch}:refresh"), ("↩ Все боты", "status")])
+    text = "\n\n".join(lines)
+    if refresh:
+        await show_screen(update, text, reply_markup=keyboard(rows))
+    else:
+        await update.effective_chat.send_message(text, reply_markup=keyboard(rows))
+
+
+async def show_story_bot_log(update, context, number, entry):
+    info = entry.get("levelup_info") or {}
+    if not entry.get("levelup") or not info.get("story"):
+        await show_screen(update, "ЛОГ сюжета доступен только в LevelUP с Дядей Славой.",
+                          reply_markup=bot_keyboard(context, number, entry))
+        return
+    details = read_status(entry)
+    body = format_story_log(number, info, details, entry["process"].poll() is None)
+    batch = context.bot_data["batch"]
+    markup = keyboard([[("🔄 Обновить ЛОГ", f"b:{batch}:{number}:storylog")],
+                       [("📋 Все сюжетные боты", f"lvl:log:{batch}:refresh")],
+                       [("↩ К боту", f"b:{batch}:{number}:status")]])
+    await show_long_screen(update, "📋 ЛОГ — Дядя Слава", body, markup)
 
 
 async def logs_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -1672,6 +1757,9 @@ async def button_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
         await update.effective_chat.send_message(
             f"⏹ Регистрация остановлена.\nСоздано: {reg['created']}/{reg['total']}\nЗаписей в JSON: {registry.count()}",
             reply_markup=menu())
+    elif re.fullmatch(r"lvl:log:[0-9a-f]{8}:(open|refresh)", action):
+        _, _, batch, operation = action.split(":")
+        await show_story_group_log(update, context, batch, refresh=operation == "refresh")
     elif action == "lvl:file":
         data = levelup_accounts_json(context.bot_data)
         if data:
@@ -1688,6 +1776,8 @@ async def button_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
             await update.effective_chat.send_message("accounts.json пока пуст.")
     elif action in ("mode:existing", "mode:auto", "mode:register", "mode:levelup", "mode:cbt2"):
         await begin_mode(update, context, action.split(":")[1])
+    elif action in ("lvl:story:on", "lvl:story:off"):
+        await choose_levelup_story(update, context, action.endswith(":on"))
     elif action.startswith("count:"):
         await set_count(update, context, action.split(":", 1)[1])
     elif action == "saved":
@@ -1741,6 +1831,12 @@ async def button_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
         handler = {"status": status_command, "logs": logs_command, "stop": stop_command}.get(parts[3])
         if parts[3] in ("control", "text", "buttons", "interfaces", "chat", "walk", "halt", "coords", "character", "players", "inventory", "dialog") and len(parts) == 4:
             await show_control(update, context, parts[2], parts[3])
+        elif parts[3] == "storylog" and len(parts) == 4:
+            entry = selected_bot(context, context.args)
+            if entry is None:
+                await show_screen(update, "Бот не найден.", reply_markup=menu())
+                return
+            await show_story_bot_log(update, context, int(parts[2]), entry)
         elif parts[3] == "tutorial" and len(parts) == 4:
             entry = selected_bot(context, context.args)
             if entry is None:
