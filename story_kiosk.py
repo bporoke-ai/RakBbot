@@ -11,11 +11,13 @@ MENU_TIMEOUT = 4.0
 MAX_REQUESTS = 4
 ARRIVAL = 0.35
 COUNTER_ARRIVAL = 0.15
+PICKUP_ALIGNMENT = 0.8
 
 # Player positions in 1000163617.mp4, 00:10–00:15. Only this spawn has a recorded kiosk.
 START = (2748.46, -2442.06, 21.81)
 PATH = ((2748.44, -2439.89, 21.81), (2747.09, -2431.48, 21.81),
         (2744.60, -2429.13, 21.82), (2744.26, -2428.93, 21.82))
+COUNTER_ROTATION = 58.58
 FOODS = ("сосиска в тесте", "хот-дог", "чебурек", "пирожок")
 TITLES = {"меню ларька", "уличный киоск", "киоск", "ларек", "ларёк"}
 RUBLES = r"(?:₽|р\.?|руб(?:\.|лей|ля)?)"
@@ -121,22 +123,31 @@ def kiosk_target(pos, icons, labels, pickups, checkpoint, previous=None, recorde
     else:
         return None, None, None
 
-    # A late pickup can arrive without its paired icon, or with a different
-    # model/type. Match it to a specific kiosk anchor and reject ambiguity.
-    candidates = []
+    # The pickup model and type can differ between servers. If both are
+    # unfamiliar, require a unique match right at the kiosk anchor.
+    markers_near_anchor = [p for p in unique if math.dist(p[:2], anchor[:2]) <= 2
+                           and abs(p[2] - anchor[2]) <= 2]
+    reference_points = [anchor]
+    if len(markers_near_anchor) == 1:
+        reference_points.append(markers_near_anchor[0])
+    aligned, nearby = [], []
     for pickup_id, pickup in pickups.items():
         if type(pickup_id) is not int or pickup_id < 0 or not isinstance(pickup, dict):
             continue
         known_model = pickup.get("model_id") == 19132
         known_type = pickup.get("spawn_type") == 23
-        if not (known_model or known_type):
-            continue
         location = point([pickup.get(axis) for axis in ("x", "y", "z")])
         if not usable(location):
             continue
+        if any(math.dist(location[:2], p[:2]) <= PICKUP_ALIGNMENT and abs(location[2] - p[2]) <= 1.5
+               for p in reference_points):
+            aligned.append((location, pickup_id))
+        if not (known_model or known_type):
+            continue
         match_radius = 3.5 if known_model and known_type else 2
         if math.dist(location[:2], anchor[:2]) <= match_radius and abs(location[2] - anchor[2]) <= 2:
-            candidates.append((location, pickup_id))
+            nearby.append((location, pickup_id))
+    candidates = aligned if aligned else nearby
     if len(candidates) == 1:
         location, pickup_id = candidates[0]
         return location, pickup_id, source + " и точка взаимодействия"
@@ -154,6 +165,7 @@ class KioskRun:
         self.path_index = self.retries = 0
         self.requests = set()
         self.last_request = None
+        self.target_status = None
         self.move_id = self.destination = None
         self.standing_at = None
         self.standing_since = 0.0
@@ -181,11 +193,16 @@ class KioskRun:
         return summary
 
     def receive(self, data):
-        self.generation += 1
         if data.get("c") == 1 and data.get("o") != 1:
+            if not self.open:
+                # The server may clear the GUI while streaming in the area.
+                # A close with no previous open should not stop the approach.
+                return
+            self.generation += 1
             self.open, self.closed, self.plain, self.rows = False, True, False, None
             self.unsafe = False
             return
+        self.generation += 1
         # Respect a currency sent before the list, even if a later page omits it.
         if data.get("currency", "RUB_GAME") != "RUB_GAME" or data.get("premium") or data.get("donate"):
             self.unsafe = True
@@ -269,7 +286,11 @@ class KioskRun:
         if not near(pos, target):
             self.stop(api)
             self.standing_at = None
+            self.target_status = None
             return "Киоск · нет однозначной метки в пределах 40 м"
+        self.target_status = f"{source}, XYZ {tuple(round(v, 2) for v in target)}"
+        if pickup is not None:
+            self.target_status += f", точка ID {pickup}"
         if self.destination != target and self.move_id is not None:
             self.stop(api)
         if math.dist(pos, target) > arrival:
@@ -281,6 +302,10 @@ class KioskRun:
             return "Киоск · жду остановки у прилавка"
         if self.standing_at != target:
             self.standing_at, self.standing_since = target, now
+            if target == PATH[-1]:
+                rotate = getattr(api, "setbotrotation", None)
+                if callable(rotate):
+                    rotate(COUNTER_ROTATION)
         if now - self.standing_since < INTERACTION_DELAY:
             return "Киоск · в точке у прилавка, жду синхронизации"
         if now < self.next_try:
@@ -308,5 +333,5 @@ class KioskRun:
                 api.SendPickup(pickup_id)
             return f"Киоск · {label} ID {pickup_id}, жду меню"
         if pickup is None:
-            return "Киоск · меню не пришло, жду ID точки от сервера"
+            return "Киоск · меню не открылось, точка не распознана"
         return "Киоск · меню не получено, см. «ЛОГ» → «Подробно»"

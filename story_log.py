@@ -43,8 +43,19 @@ def format_story_log(number, info, details, alive, compact=False):
         lines.append(("Причина: " if problem else "Действие: " if alive else "Последнее действие: ")
                      + clean(action, 65 if compact else 250))
     if not compact:
-        if p.get("stage_id") == "kiosk" and details.get("story_kiosk"):
-            lines.append(clean(details["story_kiosk"], 130))
+        if p.get("stage_id") == "kiosk":
+            if details.get("story_kiosk"):
+                lines.append(clean(details["story_kiosk"], 190))
+            if details.get("kiosk_target"):
+                lines.append("Цель у киоска · " + clean(details["kiosk_target"], 120))
+            scan = details.get("pickup_scan") or {}
+            if scan.get("state") == "ok":
+                lines.append(f"Игровых точек в 25 м · {scan['within_25m']}")
+                for pickup in (details.get("nearby_pickups") or [])[:3]:
+                    lines.append(f"• ID {pickup['id']}, модель {pickup['model']}, "
+                                 f"тип {pickup['type']}, XYZ {pickup['position']}")
+            elif scan.get("state") == "error":
+                lines.append("Чтение игровых точек завершилось ошибкой " + clean(scan.get("error"), 50))
         if p.get("next_task"):
             lines.append("Следующее задание (по записи): " + clean(p["next_task"], 250))
         trace = details.get("tutorial_trace")

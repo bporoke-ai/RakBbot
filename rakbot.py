@@ -1119,6 +1119,7 @@ def worker(profile, mode, tutorial=False, stats=False, levelup=False, cbt2=False
                        "spawn_approach": approach_status,
                        "story_action_status": action_status,
                        "story_kiosk": kiosk_summary,
+                       "kiosk_target": kiosk_run.target_status if kiosk_run is not None else None,
                        "story_gps": story_gps_feed.snapshot() if story_mode else None,
                        "tutorial_trace": list(tutorial_trace) if tutorial else [],
                        "tutorial_transport": transport_diagnostics.snapshot() if tutorial else None,

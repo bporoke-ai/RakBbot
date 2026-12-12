@@ -6,7 +6,7 @@ from unittest.mock import Mock, patch
 
 from story_actions import StoryActions, active_dialog, dialog_choice, named_inventory_item
 from story_interfaces import StoryMenus
-from story_kiosk import KioskRun, PATH, START, kiosk_target
+from story_kiosk import COUNTER_ROTATION, KioskRun, PATH, START, kiosk_target
 from tutorial import slava_map_target, slava_interaction_ready
 from story_log import format_story_log
 from story_guard import MILESTONES, StoryGuard
@@ -83,6 +83,7 @@ class KioskTests(unittest.TestCase):
         with patch("time.monotonic", return_value=2):
             self.tick()
             self.api.pickup_interact.assert_not_called()
+            self.api.setbotrotation.assert_called_once_with(COUNTER_ROTATION)
         with patch("time.monotonic", return_value=3):
             self.tick()
         self.api.pickup_interact.assert_called_once_with(18)
@@ -104,6 +105,25 @@ class KioskTests(unittest.TestCase):
         target, key, _ = kiosk_target(position, icons, [], {9: pickup}, None)
         self.assertEqual((target, key), ((10.4, 5, 0.1), 9))
         self.assertIsNone(kiosk_target(position, icons, [], {9: pickup, 10: pickup}, None)[1])
+
+    def test_pickup_with_other_model_and_type_at_quest_icon(self):
+        pos = (10, 5, 0)
+        icons = {3: dict(position=(10, 5, 0), type=85, style=0)}
+        pickup = dict(x=10.4, y=5, z=0.08, model_id=1274, spawn_type=1)
+        unrelated = dict(x=10, y=5, z=3.0, model_id=1274, spawn_type=1)
+        distant = dict(x=11.2, y=5, z=0.0, model_id=1274, spawn_type=1)
+        target, key, _ = kiosk_target(pos, icons, [], {85: pickup, 86: unrelated, 87: distant}, None)
+        self.assertEqual((target, key), ((10.4, 5, 0.08), 85))
+        target, key, _ = kiosk_target(pos, icons, [], {85: pickup, 86: pickup}, None)
+        self.assertEqual((target, key), (pos, None))
+
+    def test_unopened_menu_close_does_not_stop_approach(self):
+        self.run_state.receive({"c": 1})
+        self.tick()
+        self.api.MoveToCoord.assert_called_once()
+        self.run_state.receive({"o": 1, "items": FOOD})
+        self.tick()
+        self.api.setbotfood.assert_called_once_with(42)
 
     def test_interact_with_server_pickup_id_and_regular_pickup_fallback(self):
         pos = (10, 5, 0)
