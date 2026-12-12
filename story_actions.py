@@ -9,7 +9,7 @@ from pathlib import Path
 from story_guard import skip_label, task_key
 from story_gps import LiveGPSDriver
 from story_mine import MineController
-from story_kiosk import HINT_BUTTONS, KIOSK_GUIDE_INTERFACE, PRICE, food_choice, food_dialog_row
+from story_kiosk import FOOD_GUIDE_ID, HINT_BUTTONS, KIOSK_GUIDE_INTERFACE, PRICE, food_choice, food_dialog_row
 from story_interfaces import MenuControls
 
 BUY_TASKS = {"medkit_buy": ("аптечка",),
@@ -383,6 +383,7 @@ class StoryActions:
         notice_at = run.food_notice_at
         guide_pending = run.guide_open and "kiosk_guide_close" not in self.sent
         waiting_for_menu = now < run.hand_menu_until
+        food_guide = run.guide_id in (FOOD_GUIDE_ID, str(FOOD_GUIDE_ID))
         if (blocked or pending_dialog or run.open or run.closed or hint or guide_pending or waiting_for_menu
                 or notice_at is not None or "food_buy" in self.sent):
             run.stop(api)
@@ -425,6 +426,11 @@ class StoryActions:
         elif guide_pending:
             self._once("kiosk_guide_close", lambda: run.dismiss_guide(api, now),
                        f"Киоск · закрытие подсказки {KIOSK_GUIDE_INTERFACE}, ID {run.guide_id}")
+        elif food_guide and (run.guide_close_sent or run.guide_close_confirmed):
+            self.status = ("Киоск · жду меню после подсказки" if now < run.next_try else
+                           "Киоск · после подсказки меню ещё не пришло")
+        elif food_guide and run.guide_open:
+            self.status = "Киоск · движок не отправил закрытие подсказки"
         else:
             self.status = run.approach(api, icons, labels, checkpoint, ready, now)
         if "food_buy" in self.sent and run.buy_at is None:

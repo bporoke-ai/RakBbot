@@ -20,7 +20,7 @@ from levelup import LevelUpWalker
 from story_guard import StoryGuard, skip_label
 from story_actions import StoryActions, foreman_answer, ITEM_TASKS, BUY_TASKS
 from story_interfaces import StoryMenus
-from story_kiosk import FOOD_GUIDE_ID, KIOSK_GUIDE_INTERFACE, KioskRun, START as KIOSK_START, decode_food_rows
+from story_kiosk import KIOSK_GUIDE_INTERFACE, KioskRun, START as KIOSK_START, decode_food_rows
 from story_gps import GPSFeed, DRIVE_TASKS, point as world_point
 from story_mine_adapter import MineAdapter
 from slava_routes import APPROACH_TASK, SpawnApproach
@@ -1358,8 +1358,6 @@ def worker(profile, mode, tutorial=False, stats=False, levelup=False, cbt2=False
                 PacketBuilder.rpc_build("picked_up_interact", CONTEXT_INTERACTION): "interaction",
                 build_json_packet(InterfaceID.CINEMATIC, {"t": 1}): "cinematic_stop",
                 build_json_packet(KIOSK_GUIDE_INTERFACE, {"c": 1}): "kiosk_guide_87",
-                build_json_packet(KIOSK_GUIDE_INTERFACE, {"c": 1, "id": FOOD_GUIDE_ID}): "kiosk_guide_87",
-                build_json_packet(KIOSK_GUIDE_INTERFACE, {"c": 1, "id": str(FOOD_GUIDE_ID)}): "kiosk_guide_87",
             })
         original_handle = bot.session.registration.handle
 

@@ -202,10 +202,8 @@ class KioskRun:
         self.guide_id = None
         self.guide_open = False
         self.hand_menu_until = 0.0
-        self.food_guide_point = None
         self.guide_close_sent = False
         self.guide_close_confirmed = False
-        self.guide_close_menu_packets = 0
         self.retry_after_guide = False
         self.target_status = None
         self.move_id = self.destination = None
@@ -308,30 +306,19 @@ class KioskRun:
         self.guide_open = True
         self.guide_id = guide_id
         self.guide_close_confirmed = False
-        # Record where the normal button opened guide 23. The temporary quest
-        # marker may disappear at that point, while the counter stays in reach.
         food_guide = guide_id in (FOOD_GUIDE_ID, str(FOOD_GUIDE_ID))
         self.hand_menu_until = time.monotonic() + MENU_TIMEOUT if food_guide else 0.0
-        if (food_guide and self.last_button == CONTEXT_INTERACTION
-                and self.last_pickup is not None and self.standing_at is not None):
-            self.food_guide_point = self.standing_at
         self.generation += 1
         return f"Киоск · получена подсказка {KIOSK_GUIDE_INTERFACE}, ID {guide_id}"
 
     def dismiss_guide(self, api, now):
         if not self.guide_open or self.open or self.closed or self.food_notice_at is not None:
             return False
-        menu_packets = self.menu_packets
-        food_guide = self.guide_id in (FOOD_GUIDE_ID, str(FOOD_GUIDE_ID))
-        if food_guide:
-            result = api.send_json(KIOSK_GUIDE_INTERFACE, {"c": 1, "id": self.guide_id})
-        else:
-            result = api.close_interface(KIOSK_GUIDE_INTERFACE)
+        result = api.close_interface(KIOSK_GUIDE_INTERFACE)
         if result is not False:
             self.next_try = now + GUIDE_MENU_WAIT
-            self.retry_after_guide = True
+            self.retry_after_guide = self.guide_id not in (FOOD_GUIDE_ID, str(FOOD_GUIDE_ID))
             self.guide_close_sent = True
-            self.guide_close_menu_packets = menu_packets
         return result
 
     def request(self, api, action, pickup_id, pos, now, pickup=None):
@@ -403,14 +390,6 @@ class KioskRun:
         if pickup is None and self.last_pickup is not None:
             self.stop(api)
             self.standing_at = None
-            if (self.retry_after_guide and self.food_guide_point is not None
-                    and self.guide_id in (FOOD_GUIDE_ID, str(FOOD_GUIDE_ID))
-                    and self.menu_packets == self.guide_close_menu_packets
-                    and math.dist(pos, self.food_guide_point) <= 0.5
-                    and len(self.requests) < MAX_REQUESTS and not self.open and not self.closed
-                    and api.getbottargetposition() is None
-                    and ("interact_after_guide", CONTEXT_INTERACTION) not in self.requests):
-                return self.request(api, "interact_after_guide", CONTEXT_INTERACTION, pos, now)
             if ("interact_after_guide", CONTEXT_INTERACTION) in self.requests:
                 return "Киоск · после повторного нажатия игра не прислала меню"
             return f"Киоск · после запроса точка {self.last_pickup} больше не видна, меню не получено"
