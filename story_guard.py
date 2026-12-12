@@ -1,5 +1,6 @@
 """Video-backed milestone monitor. Not a route executor.
-Only a fresh first task can unlock automation. A missing milestone stops
+A new run requires the first task. An explicit existing-account launch may
+start on a fresh kiosk task. A missing milestone stops
 automatic tutorial actions; a hidden quest HUD never implies completion.
 """
 import json
@@ -17,7 +18,8 @@ OPTIONAL_TASKS = {
 }
 
 class StoryGuard:
-    def __init__(self):
+    def __init__(self, *, allow_kiosk_start=False):
+        self.allow_kiosk_start = allow_kiosk_start
         self.index = -1
         self.blocked = None
         self.last_task = ""
@@ -28,8 +30,13 @@ class StoryGuard:
         key = task_key(text)
         if not key or self.blocked:
             return
+        first_event = not self.last_task
         self.last_task = key
         if self.index == -1:
+            if self.allow_kiosk_start and first_event and key == task_key(MILESTONES[1]["task"]):
+                self.index = 1
+                self.unmapped = None
+                return
             if key == task_key(MILESTONES[0]["task"]):
                 self.index = 0
                 self.unmapped = None

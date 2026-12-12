@@ -17,12 +17,14 @@ from zipfile import ZipFile
 from transport_diagnostics import TutorialTransportDiagnostics
 from levelup import LevelUpWalker
 from story_guard import StoryGuard, skip_label
-from story_actions import StoryActions, active_dialog, foreman_answer, ITEM_TASKS
+from story_actions import StoryActions, foreman_answer, ITEM_TASKS, BUY_TASKS
+from story_interfaces import StoryMenus
+from story_kiosk import KioskRun, START as KIOSK_START
 from story_gps import GPSFeed, DRIVE_TASKS
 from story_mine_adapter import MineAdapter
 from slava_routes import APPROACH_TASK, SpawnApproach
 from tutorial import (SLAVA_TASKS, WALK_TASKS, normalize, npc_answer, walk_target,
-                      slava_map_target, slava_interaction_ready, is_slava_label, kiosk_marker)
+                      slava_map_target, slava_interaction_ready, is_slava_label, KIOSK_TASK)
 
 ROOT = Path(__file__).resolve().parent
 DATA = ROOT / ".bbot"
@@ -192,8 +194,14 @@ def worker(profile, mode, tutorial=False, stats=False, levelup=False, cbt2=False
     tutorial = (mode == "auto" or levelup) and tutorial
     story_mode = bool(levelup and tutorial)
     story_started = False
-    story_guard = StoryGuard() if story_mode else None
-    story_actions = StoryActions.load() if story_mode else None
+    story_guard = StoryGuard(allow_kiosk_start=mode == "existing") if story_mode else None
+    story_actions = StoryActions.load() if tutorial else None
+    if tutorial:
+        story_actions.order_file = profile.with_name("kiosk_order.pending")
+    menus = StoryMenus() if story_mode else None
+    kiosk_run = None
+    last_kiosk_run = None
+    slava_stand = None
     mine_adapter = MineAdapter(story_actions.config.get("mine_adapter")) if story_mode else None
     story_disconnected = False
     if story_mode:
@@ -266,11 +274,6 @@ def worker(profile, mode, tutorial=False, stats=False, levelup=False, cbt2=False
     pickup_scan = None
     next_label_scan = 0.0
     inventory = None
-    story_inventory_items = []
-    story_inventory_open = False
-    story_case_menu = []
-    story_case_prizes = []
-    story_food_menu = None
     players_view = None
     control_result = None
     character = None
@@ -487,27 +490,30 @@ def worker(profile, mode, tutorial=False, stats=False, levelup=False, cbt2=False
 
     @emitter.on("OnOpenInventory", sync=True)
     def on_inventory(api, items, skin):
-        nonlocal inventory, story_inventory_items, story_inventory_open
+        nonlocal inventory
         with lock:
             inventory = clean(json.dumps(items, ensure_ascii=False))
-            if story_mode:
-                story_inventory_items = list(items) if isinstance(items, list) else []
-                story_inventory_open = True
+            if story_mode and menus.stage in ITEM_TASKS:
+                menus.inventory = list(items) if isinstance(items, list) else []
+
+    @emitter.on("onRewardList", sync=True)
+    def on_story_rewards(api, rewards):
+        with lock:
+            if story_mode and menus.stage == "gift":
+                menus.rewards = list(rewards) if isinstance(rewards, list) else []
 
     @emitter.on("CaseMenuOpen", sync=True)
     def on_story_cases(api, available_cases):
-        nonlocal story_case_menu
         with lock:
-            if story_mode and story_guard.allowed and story_guard.snapshot()["stage_id"] == "gift":
-                story_case_menu = list(available_cases) if isinstance(available_cases, list) else []
+            if story_mode and menus.stage == "gift":
+                menus.cases = list(available_cases) if isinstance(available_cases, list) else []
+                menus.prizes = []
 
     @emitter.on("CaseRewardOpen", sync=True)
     def on_story_prizes(api, prize_ids):
-        nonlocal story_case_prizes
         with lock:
-            if story_mode and story_guard.allowed and story_guard.snapshot()["stage_id"] == "gift":
-                story_case_prizes = list(prize_ids) if isinstance(prize_ids, list) else []
-
+            if story_mode and menus.stage == "gift":
+                menus.prizes = list(prize_ids) if isinstance(prize_ids, list) else []
 
     @emitter.on("OnCoordMoveEnd", sync=True)
     def on_move_end(api, movement, state):
@@ -518,7 +524,7 @@ def worker(profile, mode, tutorial=False, stats=False, levelup=False, cbt2=False
 
     @emitter.on("onQuestTask", sync=True)
     def on_quest(api, text):
-        nonlocal approach_after_scene, tutorial_task, last_task_key
+        nonlocal approach_after_scene, tutorial_task, last_task_key, kiosk_run, tutorial_npc, slava_stand
         nonlocal tutorial_walk_attempted, tutorial_walk_state, next_label_scan
         nonlocal story_started, tutorial_interaction_attempted, tutorial_last_point, tutorial_npc_answered
         set_screen("Задание", text)
@@ -526,10 +532,20 @@ def worker(profile, mode, tutorial=False, stats=False, levelup=False, cbt2=False
             task = clean(text)
             task_key = normalize(task)
             if task_key:
+                if tutorial and task_key != last_task_key:
+                    if tutorial_npc and tutorial_npc[:2] == tutorial_npc_answered:
+                        tutorial_npc = None
+                        npc_keys.clear()
+                    next_label_scan = 0.0
+                    if (kiosk_run and kiosk_run.recorded and slava_stand is None
+                            and task_key == "вернуться к дяде славе"):
+                        slava_stand = KIOSK_START
+                    kiosk_run = KioskRun(slava_stand) if task_key == KIOSK_TASK else None
                 last_task_key = task_key
                 if task_key != APPROACH_TASK:
                     approach_after_scene = False
-            if task_key != normalize(tutorial_task):
+            if task_key != normalize(tutorial_task) and not (
+                    kiosk_run is not None and tutorial_walk_state == "manual_stage" and not tutorial_task):
                 if tutorial:
                     tutorial_trace.append("Задание: " + task)
                 if task_key == APPROACH_TASK:
@@ -542,7 +558,9 @@ def worker(profile, mode, tutorial=False, stats=False, levelup=False, cbt2=False
                 tutorial_npc_answered = None
             if story_mode:
                 story_guard.observe(task)
-                story_gps_feed.enter(story_guard.snapshot()["stage_id"] if story_guard.allowed else None)
+                stage = story_guard.snapshot()["stage_id"] if story_guard.allowed else None
+                menus.enter(stage)
+                story_gps_feed.enter(stage)
                 mine_adapter.enter(story_started and story_guard.allowed and story_guard.snapshot()["stage_id"] == "uniform")
                 if story_guard.blocked:
                     tutorial_trace.append(story_guard.blocked)
@@ -550,7 +568,9 @@ def worker(profile, mode, tutorial=False, stats=False, levelup=False, cbt2=False
                 elif story_guard.unmapped:
                     tutorial_walk_state = "story_unknown_task"
             if story_mode and not story_started:
-                story_started = task_key == APPROACH_TASK
+                story_started = story_guard.allowed and menus.stage in ("approach", "kiosk")
+                if story_started and menus.stage == "kiosk":
+                    tutorial_trace.append("Сервер подтвердил этап киоска при входе существующим персонажем")
                 if not story_started:
                     tutorial_walk_state = "start_required"
             tutorial_task = task
@@ -600,7 +620,8 @@ def worker(profile, mode, tutorial=False, stats=False, levelup=False, cbt2=False
     def on_ui(api, interface_id, data):
         nonlocal tutorial_task, tutorial_npc
         nonlocal tutorial_walk_attempted, tutorial_walk_state
-        nonlocal story_inventory_open, story_inventory_items, story_case_menu, story_case_prizes, story_food_menu
+        if interface_id == InterfaceID.SHOP_FOOD and isinstance(data, list):
+            data = {"items": data}
         if interface_id == InterfaceID.AUTH or not isinstance(data, dict):
             return
         if story_mode:
@@ -618,25 +639,21 @@ def worker(profile, mode, tutorial=False, stats=False, levelup=False, cbt2=False
                 mm_scan(json.dumps(data, ensure_ascii=False))
         with lock:
             if story_mode:
-                if interface_id == InterfaceID.SHOP_FOOD:
-                    # Only accept self-describing menu rows; the pinned engine
-                    # does not parse the actual kiosk payload into these fields.
-                    story_food_menu = (list(data["items"]) if story_guard.allowed
-                                       and story_guard.snapshot()["stage_id"] == "kiosk"
-                                       and data.get("o") == 1
-                                       and isinstance(data.get("items"), list) else None)
-                if interface_id == InterfaceID.INVENTORY and (data.get("c") == 1 or data.get("t") in (16,34)):
-                    story_inventory_open = False
-                    story_inventory_items = []
-                if interface_id == InterfaceID.CASES and data.get("c") == 1:
-                    story_case_menu = []
-                    story_case_prizes = []
-            if (tutorial and normalize(tutorial_task) == "перекусить в уличном киоске"
-                    and interface_id == InterfaceID.SHOP_FOOD and data.get("o") == 1
-                    and tutorial_walk_state in ("waiting_checkpoint", "walk_started", "kiosk_pickup_requested")):
-                tutorial_walk_attempted = True
-                tutorial_walk_state = "kiosk_menu_open"
-                tutorial_trace.append("Киоск: получено меню еды")
+                menus.receive(interface_id, data, InterfaceID)
+            if kiosk_run is not None and interface_id == InterfaceID.SHOP_FOOD:
+                kiosk_run.receive(data)
+                if kiosk_run.open:
+                    tutorial_walk_attempted = True
+                    tutorial_walk_state = "kiosk_menu_open"
+                    rows = kiosk_run.rows
+                    tutorial_trace.append("Киоск · " + (f"получено строк меню {len(rows)}" if rows is not None
+                                           else "получено меню без списка блюд"))
+                elif kiosk_run.closed:
+                    tutorial_trace.append("Киоск · меню закрыто")
+            if tutorial and interface_id == InterfaceID.DIALOG_MENU and data.get("c") == 1 and data.get("o") != 1:
+                last_dialog = api.GetDialog()
+                if isinstance(last_dialog, dict):
+                    story_actions.answered_dialog = dict(last_dialog)
             if interface_id in (InterfaceID.QUEST_TASK, InterfaceID.CINEMATIC,
                                 InterfaceID.DIALOG_MENU, InterfaceID.NPC_DIALOG,
                                 InterfaceID.DIALOG_NPC) or (tutorial and interface_id in (InterfaceID.SHOP_FOOD, InterfaceID.REWARD,
@@ -650,12 +667,12 @@ def worker(profile, mode, tutorial=False, stats=False, levelup=False, cbt2=False
                     interface_events.append(event)
             # Preserve structural diagnostics for unrecognized interfaces separately.
             # Do not log arbitrary values: unknown payloads may contain private data.
-            if tutorial and normalize(tutorial_task) == APPROACH_TASK and interface_id not in names:
+            if tutorial and last_task_key and interface_id not in names:
                 keys = [clean(key)[:40] for key in list(data)[:30]]
                 flags = {key: data[key] for key in ("o", "c", "t")
                          if type(data.get(key)) in (int, bool) and data[key] in range(256)
                          and str(data[key]) != account["password"]}
-                summary = {"keys": keys, "flags": flags}
+                summary = {"stage": menus.stage if story_mode else None, "keys": keys, "flags": flags}
                 event = {"id": interface_id, "name": "Неизвестный интерфейс (структура)",
                          "json": json.dumps(summary, ensure_ascii=False, separators=(",", ":"))}
                 if not interaction_events or any(interaction_events[-1][key] != value for key, value in event.items()):
@@ -784,9 +801,11 @@ def worker(profile, mode, tutorial=False, stats=False, levelup=False, cbt2=False
         nonlocal tutorial_last_point, tutorial_npc, tutorial_npc_answered
         nonlocal frozen, checkpoint, inventory, character, control_result, players_view
         nonlocal race_checkpoint, nearby_labels, nearby_pickups, pickup_scan, next_label_scan, world_seen
-        nonlocal story_disconnected, last_task_key
+        nonlocal story_disconnected, last_task_key, kiosk_run, slava_stand
         with lock:
+            kiosk_run = slava_stand = None
             if story_mode:
+                menus.enter(None)
                 story_disconnected = True
                 story_actions.disconnect()
                 mine_adapter.disconnect()
@@ -993,6 +1012,8 @@ def worker(profile, mode, tutorial=False, stats=False, levelup=False, cbt2=False
                     sent = api.SendDialogResponse(r=1, i="")
                 else:
                     raise ValueError("Этот тип ответа не поддержан")
+                if tutorial and sent:
+                    story_actions.answered_dialog = dict(dialog)
                 result = "Ответ диалогу передан движку" if sent else "Ответ не отправлен"
             else:
                 raise ValueError("Неизвестное действие")
@@ -1026,7 +1047,9 @@ def worker(profile, mode, tutorial=False, stats=False, levelup=False, cbt2=False
             try:   # закрыть диалог статистики, чтобы он не мешал движению
                 dialog = api.GetDialog()
                 if dialog and dialog.get("dialog_id") not in (None, -1, 65535):
-                    api.SendDialogResponse(r=0, i="")
+                    sent = api.SendDialogResponse(r=0, i="")
+                    if tutorial and sent:
+                        story_actions.answered_dialog = dict(dialog)
             except Exception:
                 pass
         if mm["stage"] in ("done", "failed") and mm["refresh_at"] is None:
@@ -1040,12 +1063,12 @@ def worker(profile, mode, tutorial=False, stats=False, levelup=False, cbt2=False
 
     last_report = None
     last_state = None
-    last_approach = None
+    last_progress = None
     last_snapshot_at = 0.0
     state_path = status.with_name("state.json")
 
     def report(state):
-        nonlocal last_report, last_state, last_snapshot_at, world_seen, last_approach
+        nonlocal last_report, last_state, last_snapshot_at, world_seen, last_progress
         now = time.monotonic()
         approach_status = approach.status
         with lock:
@@ -1069,6 +1092,14 @@ def worker(profile, mode, tutorial=False, stats=False, levelup=False, cbt2=False
                     and (server_position is not None or (spawn_queued and approach.route))):
                 world_seen = True
             in_world = state in ("authenticated", "submitted") and world_seen
+            if last_task_key and last_task_key != APPROACH_TASK:
+                approach_status = None
+            action_status = ((approach_status or story_actions.status) if story_mode else
+                             story_actions.status if kiosk_run is not None else None)
+            if kiosk_run is not None and story_actions.stage != "kiosk":
+                action_status = kiosk_run.status
+            kiosk_summary = kiosk_run.describe() if kiosk_run is not None else None
+            progress = (approach_status, action_status, tutorial_task, kiosk_summary)
         summary = (state, in_world)
         changed = summary != last_state
         if changed:
@@ -1076,9 +1107,9 @@ def worker(profile, mode, tutorial=False, stats=False, levelup=False, cbt2=False
             state_tmp.write_text(json.dumps({"state": state, "in_world": in_world}, separators=(",", ":")))
             state_tmp.replace(state_path)
             last_state = summary
-        elif approach_status == last_approach and now - last_snapshot_at < (5.0 if walker is not None else 3.0):
+        elif progress == last_progress and now - last_snapshot_at < (5.0 if walker is not None else 3.0):
             return
-        last_approach = approach_status
+        last_progress = progress
         last_snapshot_at = now
         tmp = status.with_suffix(".tmp")
         with lock:
@@ -1086,7 +1117,8 @@ def worker(profile, mode, tutorial=False, stats=False, levelup=False, cbt2=False
                        "tutorial_task": tutorial_task if tutorial or normalize(tutorial_task) == APPROACH_TASK else None,
                        "story_progress": story_guard.snapshot() if story_mode else None,
                        "spawn_approach": approach_status,
-                       "story_action_status": (approach_status or story_actions.status) if story_mode else None,
+                       "story_action_status": action_status,
+                       "story_kiosk": kiosk_summary,
                        "story_gps": story_gps_feed.snapshot() if story_mode else None,
                        "tutorial_trace": list(tutorial_trace) if tutorial else [],
                        "tutorial_transport": transport_diagnostics.snapshot() if tutorial else None,
@@ -1243,7 +1275,7 @@ def worker(profile, mode, tutorial=False, stats=False, levelup=False, cbt2=False
                 if manual:
                     # Manual control takes priority for this stage; no automatic retry.
                     with lock:
-                        if tutorial_task:
+                        if tutorial_task or kiosk_run is not None:
                             tutorial_walk_attempted = True
                             tutorial_walk_state = "manual_stage"
                             if tutorial_npc is not None:
@@ -1265,14 +1297,11 @@ def worker(profile, mode, tutorial=False, stats=False, levelup=False, cbt2=False
                             tutorial_walk_attempted = True
                             tutorial_walk_state = "npc_answered"
                         point = None
-                        pickup_id = None
-                        kiosk = None
-                        if (tutorial and normalize(task) == "перекусить в уличном киоске"
-                                and not npc_keys and not npc
-                                and tutorial_walk_state in ("waiting_checkpoint", "walk_started")):
-                            kiosk = kiosk_marker(task, map_icons, bot.api.getallpickups())
                         source = "Checkpoint"
-                        if (not routed and not tutorial_walk_attempted and not npc_keys and not npc
+                        if (not routed and kiosk_run is None and not tutorial_walk_attempted and not npc_keys and not npc
+                                and (not tutorial or not story_actions.pending_dialog(bot.api.GetDialog()))
+                                and not (story_mode and menus.stage in BUY_TASKS
+                                         and any("/buy" in l.get("text", "").lower() for l in nearby_labels))
                                 and not (story_mode and story_guard.snapshot()["stage_id"] == "uniform"
                                          and "dialog" in story_actions.sent_by_stage.get("uniform", set()))):
                             position = bot.api.getbotposition()
@@ -1280,12 +1309,13 @@ def worker(profile, mode, tutorial=False, stats=False, levelup=False, cbt2=False
                             use_checkpoint = tutorial and not (story_mode and normalize(task) in SLAVA_TASKS)
                             if use_checkpoint and checkpoint is not None:
                                 point = walk_target(task, checkpoint, position, sync, frozen)
-                            elif kiosk is not None:
-                                point = walk_target(task, kiosk[1], position, sync, frozen)
-                                source = "MapIcon + pickup"
                             else:
                                 point = slava_map_target(task, map_icons, nearby_labels, position, sync, frozen)
                                 source = "MapIcon + 3D label"
+                                if (point is None and normalize(task) == "вернуться к дяде славе"
+                                        and slava_stand is not None and (not story_mode or menus.stage == "return_first")):
+                                    point = walk_target(task, slava_stand, position, sync, frozen)
+                                    source = "Место первого разговора"
                         if point == tutorial_last_point:
                             point = None
                         interact = (tutorial and not respond and not npc_keys and not npc
@@ -1295,24 +1325,18 @@ def worker(profile, mode, tutorial=False, stats=False, levelup=False, cbt2=False
                                     and bot.api.getbotsyncstate() == "onfoot"
                                     and bot.api.getbottargetposition() is None
                                     and not tutorial_interaction_attempted
-                                    and slava_dialog_allows_interaction(bot.api.GetDialog())
+                                    and not story_actions.pending_dialog(bot.api.GetDialog())
                                     and slava_interaction_ready(task, map_icons, nearby_labels,
-                                                                bot.api.getbotposition(), approach.goal))
+                                                                bot.api.getbotposition(), approach.goal,
+                                                                slava_stand if not story_mode or menus.stage == "return_first" else None))
                         if interact:
                             tutorial_interaction_attempted = True
                             tutorial_walk_attempted = True
                             tutorial_walk_state = "interaction_requested"
-                        if (kiosk is not None and not respond and not interact
-                                and frozen is False and bot.session.connected
-                                and bot.api.getbotsyncstate() == "onfoot"
-                                and bot.api.getbottargetposition() is None
-                                and slava_dialog_allows_interaction(bot.api.GetDialog())
-                                and math.dist(bot.api.getbotposition(), kiosk[2]) <= 0.5):
-                            pickup_id = kiosk[0]
-                            tutorial_walk_attempted = True
-                            tutorial_walk_state = "kiosk_pickup_requested"
                     if respond:
                         try:
+                            if normalize(task) == APPROACH_TASK:
+                                slava_stand = bot.api.getbotposition()
                             bot.api.send_npc_dialog_response(key)
                             with lock:
                                 tutorial_trace.append("Ответ NPC передан движку; ждём новое задание")
@@ -1332,15 +1356,6 @@ def worker(profile, mode, tutorial=False, stats=False, levelup=False, cbt2=False
                             with lock:
                                 tutorial_walk_state = "interaction_failed"
                                 tutorial_trace.append("Ошибка взаимодействия: " + type(exc).__name__)
-                    elif pickup_id is not None:
-                        try:
-                            bot.api.SendPickup(pickup_id)
-                            with lock:
-                                tutorial_trace.append(f"Киоск: pickup {pickup_id} передан движку; ждём меню")
-                        except Exception as exc:
-                            with lock:
-                                tutorial_walk_state = "kiosk_pickup_failed"
-                                tutorial_trace.append("Ошибка pickup киоска: " + type(exc).__name__)
                     elif point is not None and bot.api.getbottargetposition() is None:
                         with lock:
                             tutorial_walk_attempted = True
@@ -1354,6 +1369,35 @@ def worker(profile, mode, tutorial=False, stats=False, levelup=False, cbt2=False
                             tutorial_walk_state = "walk_failed"
                             with lock:
                                 tutorial_trace.append("Ошибка движения: " + type(exc).__name__)
+                if tutorial:
+                    with lock:
+                        current = kiosk_run
+                        enabled = (current is not None and not manual and tutorial_walk_state != "manual_stage"
+                                   and auth_state in ("authenticated", "submitted") and bot.session.connected
+                                   and not story_disconnected and not manual_control_pending()
+                                   and (not story_mode or (story_started and world_seen and story_guard.allowed
+                                                          and menus.stage == "kiosk")))
+                        if enabled:
+                            inputs = (dict(map_icons), list(nearby_labels), checkpoint, frozen is False,
+                                      bool(npc_keys or tutorial_npc))
+                    # Movement and menu calls may synchronously emit another event.
+                    try:
+                        if last_kiosk_run is not None and (not enabled or last_kiosk_run is not current):
+                            last_kiosk_run.stop(bot.api)
+                        if (not story_mode and story_actions.stage == "kiosk" and current is None
+                                and last_task_key == "вернуться к дяде славе"):
+                            story_actions.enter("return_first")
+                        last_kiosk_run = current if enabled else None
+                        if enabled and current is kiosk_run:
+                            line = story_actions.tick_kiosk(bot.api, current, *inputs,
+                                current=lambda: current is kiosk_run and bot.session.connected and not manual_control_pending())
+                            if line:
+                                with lock:
+                                    tutorial_trace.append(line)
+                        elif current is not None and (manual or tutorial_walk_state == "manual_stage"):
+                            story_actions.status = "Киоск · ручное управление"
+                    except Exception as exc:
+                        story_actions.status = "Киоск · ошибка " + type(exc).__name__
                 if story_mode and not story_disconnected:
                     with lock:
                         gps_stage = story_guard.snapshot()["stage_id"] if story_guard.allowed and story_started and world_seen else None
@@ -1364,45 +1408,56 @@ def worker(profile, mode, tutorial=False, stats=False, levelup=False, cbt2=False
                         if (gps_stage not in DRIVE_TASKS or gps_blocked or manual_control_pending()
                                 or auth_state not in ("authenticated", "submitted")
                                 or bot.api.getbotsyncstate() not in ("vehicle", "driver", "invehicle")
-                                or active_dialog(bot.api.GetDialog())):
+                                or story_actions.pending_dialog(bot.api.GetDialog())):
                             story_actions.gps.stop(bot.api)
                     except Exception as exc:
                         story_actions.status = "GPS: ошибка остановки " + type(exc).__name__
                 if (story_mode and not story_disconnected and story_started and world_seen
                         and story_guard.allowed and auth_state in ("authenticated", "submitted")
-                        and not manual_control_pending()):
+                        and not manual and not manual_control_pending() and tutorial_walk_state != "manual_stage"
+                        and menus.stage != "kiosk"):
                     with lock:
                         action_stage = story_guard.snapshot()["stage_id"]
                         action_labels = list(nearby_labels)
                         action_checkpoint = checkpoint
-                        action_inventory = list(story_inventory_items)
-                        action_inventory_open = story_inventory_open
-                        action_cases = list(story_case_menu)
-                        action_prizes = list(story_case_prizes)
-                        action_food = list(story_food_menu) if story_food_menu is not None else None
+                        action_inventory = menus.inventory
+                        action_cases = menus.cases
+                        action_prizes = menus.prizes
+                        action_rewards = menus.rewards
+                        live_menu = menus.menu
+                        action_draws = dict(textdraws) if live_menu else {}
                         action_npc = bool(npc_keys or tutorial_npc)
                         action_frozen = frozen
                         action_gps = story_gps_feed.snapshot()
                     try:
                         story_actions.enter(action_stage)
                         action_api = bot.api
+                        controls = menus.controls(action_api, live_menu, action_draws) if live_menu else action_api
                         action_dialog = action_api.GetDialog()
                         action_note = None
-                        if active_dialog(action_dialog):
+                        if action_stage != menus.stage or not story_guard.allowed:
+                            action_note = None
+                        elif story_actions.pending_dialog(action_dialog):
                             if not action_npc:
                                 action_note = story_actions.tick_dialog(action_api, action_stage, action_dialog)
-                        elif not action_npc:
+                        elif action_npc:
+                            if tutorial_walk_state == "npc_answered":
+                                story_actions.status = "Ответ отправлен, жду новое задание"
+                            else:
+                                story_actions.status = "Открыт диалог NPC, проверьте доступные ответы"
+                        else:
                             if action_stage in ITEM_TASKS:
-                                action_note = story_actions.tick_inventory(action_api, action_stage, action_inventory, action_inventory_open)
-                            elif action_stage == "kiosk" and action_food is not None:
-                                action_note = story_actions.tick_food(action_api, action_stage, action_food)
+                                action_note = story_actions.tick_inventory(action_api, action_stage, action_inventory, action_inventory is not None)
+                            elif action_stage in BUY_TASKS:
+                                action_note = story_actions.tick_shop(action_api, action_stage, action_labels,
+                                    action_api.getbotposition(), action_frozen is False and action_api.getbotsyncstate() == "onfoot")
                             elif action_stage == "drive_style":
                                 get_style = getattr(action_api, "get_story_styling_menu", None)
-                                style_menu = get_style() if callable(get_style) else None
+                                style_menu = get_style() if callable(get_style) else live_menu
                                 if isinstance(style_menu, dict) and style_menu.get("open") is True:
                                     story_actions.gps.stop(action_api)
                                     action_note = story_actions.tick_styling(
-                                        action_api, action_stage, style_menu,
+                                        action_api if callable(get_style) else controls, action_stage, style_menu,
                                         action_api.getbottargetposition() is None)
                                 else:
                                     action_note = story_actions.tick_route(action_api, action_stage,
@@ -1411,17 +1466,21 @@ def worker(profile, mode, tutorial=False, stats=False, levelup=False, cbt2=False
                                         live_gps=action_gps)
                             elif action_stage == "refuel":
                                 get_quote = getattr(action_api, "get_story_fuel_quote", None)
-                                quote = get_quote() if callable(get_quote) else None
+                                quote = get_quote() if callable(get_quote) else live_menu
                                 if quote is None:
                                     story_actions.status = "АЗС: нет подтверждённого меню или адаптера оплаты"
                                 else:
-                                    action_note = story_actions.tick_fuel(action_api, action_stage, quote,
+                                    action_note = story_actions.tick_fuel(
+                                        action_api if callable(get_quote) else controls, action_stage, quote,
                                         action_api.getbotsyncstate() in ("vehicle","driver","invehicle")
                                         and action_api.getbottargetposition() is None)
                             elif action_stage == "gift":
-                                action_note = story_actions.tick_case(action_api, action_stage, action_cases, action_prizes)
+                                if action_prizes or action_cases or story_actions.case_requested:
+                                    action_note = story_actions.tick_case(action_api, action_stage, action_cases, action_prizes)
+                                elif action_rewards:
+                                    action_note = story_actions.tick_reward(action_api, action_stage, action_rewards)
                             elif action_stage == "uniform":
-                                mine_api = (mine_adapter.bind(action_api) if mine_adapter.matches(action_api) else action_api)
+                                mine_api = (mine_adapter.bind(action_api) if mine_adapter.matches(action_api) else controls)
                                 action_note = story_actions.tick_mine(mine_api, action_stage, action_labels,
                                     action_api.getbotposition(), action_frozen is False and action_api.getbotsyncstate()=="onfoot",
                                      checkpoint=action_checkpoint)
@@ -1453,7 +1512,7 @@ def worker(profile, mode, tutorial=False, stats=False, levelup=False, cbt2=False
                                 note(line)
                 if mm["enabled"] and walker is not None:
                     save_and_refresh_stats(bot.api)
-                if mm["enabled"] and mm["stage"] not in ("done", "failed") \
+                if mm["enabled"] and kiosk_run is None and mm["stage"] not in ("done", "failed") \
                         and auth_state in ("authenticated", "submitted") \
                         and (walker is None or walker.next_walk is not None):
                     now = time.monotonic()
@@ -1509,7 +1568,9 @@ def worker(profile, mode, tutorial=False, stats=False, levelup=False, cbt2=False
                 scan_due = time.monotonic() >= next_label_scan
                 if (tutorial or find_slava_marker) and scan_due:
                     scanning_slava = normalize(tutorial_task) in SLAVA_TASKS
-                    next_label_scan = time.monotonic() + (1.0 if scanning_slava and not tutorial_interaction_attempted else 5.0)
+                    scanning_shop = story_mode and menus.stage in BUY_TASKS
+                    frequent = scanning_shop or kiosk_run is not None or (scanning_slava and not tutorial_interaction_attempted)
+                    next_label_scan = time.monotonic() + (1.0 if frequent else 5.0)
                     position = character["position"]
                     labels = []
                     try:
@@ -1522,6 +1583,7 @@ def worker(profile, mode, tutorial=False, stats=False, levelup=False, cbt2=False
                                 labels.append({"id": label_id, "text": clean(label.get("text"))[:120],
                                                "position": [round(v, 2) for v in point], "distance": round(distance, 1)})
                         labels.sort(key=lambda item: (scanning_slava and not is_slava_label(item["text"]),
+                                                      scanning_shop and "/buy" not in item["text"].lower(),
                                                       item["distance"]))
                         labels = labels[:10]
                         with lock:
@@ -1562,8 +1624,10 @@ def worker(profile, mode, tutorial=False, stats=False, levelup=False, cbt2=False
             mine_poll = (story_mode and not story_disconnected and story_guard.allowed
                          and story_guard.snapshot()["stage_id"] == "uniform"
                          and "dialog" in story_actions.sent_by_stage.get("uniform", set())
-                         and (mine_adapter.matches(bot.api) or callable(getattr(bot.api, "get_story_mine_state", None))))
-            moving = (walker is not None and walker.walking) or approach.move_id is not None
+                         and (menus.menu is not None or mine_adapter.matches(bot.api)
+                              or callable(getattr(bot.api, "get_story_mine_state", None))))
+            moving = ((walker is not None and walker.walking) or approach.move_id is not None
+                      or (kiosk_run is not None and kiosk_run.move_id is not None))
             time.sleep(0.05 if mine_poll else 0.1 if moving else 1)
         report("stopped")
         return 0

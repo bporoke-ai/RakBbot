@@ -989,7 +989,7 @@ def levelup_board(shared, infos, ip, port):
             level = stat_level(details)
             if info.get("story"):
                 text = "сюжет: " + str(details.get("tutorial_task") or "ожидает начало")[:100]
-                text += " [" + str(details.get("spawn_approach") or details.get("tutorial") or "ожидание")[:80] + "]"
+                text += " [" + str(details.get("spawn_approach") or details.get("story_action_status") or details.get("tutorial") or "ожидание")[:80] + "]"
             elif details.get("spawn_approach"):
                 text = str(details["spawn_approach"])[:100]
             else:
@@ -1295,7 +1295,7 @@ def tutorial_summary(details, enabled):
         "npc_answered": "💬 Ответ NPC отправлен",
         "kiosk_pickup_requested": "⏳ Взаимодействие с киоском; ждём меню еды",
         "kiosk_pickup_failed": "⚠️ Ошибка взаимодействия с киоском",
-        "kiosk_menu_open": "🍔 Получено меню еды; требуется выбор",
+        "kiosk_menu_open": "🍔 Получено меню еды",
         "walk_failed": "⚠️ Ошибка запуска движения",
         "manual_stage": "✋ Требуется ручное действие",
         "skip_attempted": "⏳ Запрошен пропуск обучения",
@@ -1307,6 +1307,8 @@ def tutorial_summary(details, enabled):
     character = details.get("character") or {}
     if details.get("spawn_approach"):
         action = str(details["spawn_approach"])[:250]
+    elif details.get("story_action_status"):
+        action = str(details["story_action_status"])[:250]
     elif state == "walk_started":
         action = ("🚶 Движется к цели" if character.get("target") is not None else
                   "⏳ Движение остановилось, ждём игровое событие")
@@ -1713,7 +1715,7 @@ async def show_control(update, context, number, action):
             f"{event['time']} UTC | ID {event['id']} | {event['name']}\n{event['json']}"
             for event in values
         ]
-        values.append("Неизвестные интерфейсы при первом задании:\n" + ("\n\n".join(
+        values.append("Другие интерфейсы сюжета:\n" + ("\n\n".join(
             f"{event['time']} UTC | ID {event['id']}\n{event['json']}" for event in unknown
         ) if unknown else "не обнаружены"))
         rpc = details.get("unknown_rpcs")

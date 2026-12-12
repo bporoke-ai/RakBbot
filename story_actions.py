@@ -4,16 +4,42 @@ No teleport, no paid case opening, no automatic resumption.
 import json
 import math
 import re
+import time
 from pathlib import Path
 from story_guard import skip_label, task_key
 from story_gps import LiveGPSDriver
 from story_mine import MineController
+from story_kiosk import PRICE, food_choice, food_dialog_row
+from story_interfaces import MenuControls
 
 BUY_TASKS = {"medkit_buy": ("аптечка",),
              "repair_buy": ("ремонтный набор",)}
 DRIVE_TASKS = {"drive_shop", "drive_style", "drive_fuel", "leave_fuel",
                "drive_arzamas", "drive_mine", "return_final"}
 SHOP_TITLE = "магазин 24/7"
+STAGE_STATUS = {
+    "approach": "Ищу Дядю Славу на спавне",
+    "kiosk": "Ищу киоск рядом со спавном",
+    "return_first": "Возвращаюсь к Дяде Славе",
+    "parking": "Ищу метку парковки",
+    "medkit_buy": "Ищу прилавок с аптечкой в 24/7",
+    "repair_buy": "Ищу прилавок с ремонтным набором в 24/7",
+    "enter_shop": "Ищу вход в 24/7",
+    "exit_shop": "Ищу выход из магазина",
+    "exit_second_shop": "Ищу выход из магазина",
+    "drive_style": "Ищу маршрут к стайлинг-центру",
+    "refuel": "Жду меню заправки",
+    "canister": "Ищу точку покупки канистры",
+    "enter_mine": "Ищу вход в шахту и прораба",
+    "uniform": "Жду предложения о работе шахтёром",
+    "deliver_ore": "Ищу метку сдачи руды",
+    "quit_mine": "Жду диалог с прорабом",
+    "exit_mine": "Ищу выход из шахты",
+    "gift": "Жду учебный подарок или список кейсов",
+}
+for car_stage in ("enter_first", "enter_second_car", "enter_return_car"):
+    STAGE_STATUS[car_stage] = "Нужна посадка в сюжетный автомобиль"
+
 ITEM_TASKS = {"medkit_use": ("medkit", "аптечка"),
               "canister_use": ("canister_item", "канистра с бензином"),
               "repair_use": ("repair_item", "ремонтный набор")}
@@ -37,7 +63,8 @@ def named_inventory_item(items, name, cfg):
         for i in items:
             if not isinstance(i, dict):
                 continue
-            names = [clean(i[k]) for k in ("name", "title", "item_name") if isinstance(i.get(k), str)]
+            names = [re.sub(r"\s*\([1-9]\d*\s*ед\.?\)$", "", clean(i[k]))
+                     for k in ("name", "title", "item_name", "n") if isinstance(i.get(k), str)]
             if not names or any(n != name for n in names):
                 continue
             ids = [i[k] for k in ("ga", "item_id", "id") if k in i]
@@ -70,9 +97,18 @@ def clean(value):
     return task_key(value).strip(" .:!")
 
 def active_dialog(dialog):
-    return isinstance(dialog, dict) and dialog.get("dialog_id") not in (None, -1, 65535)
+    if not isinstance(dialog, dict) or dialog.get("dialog_id") in (None, -1, 65535):
+        return False
+    return not (dialog.get("dialog_id") == 0 and dialog.get("dialog_style") == 0
+                and all(isinstance(dialog.get(k), str) and not dialog[k].strip()
+                        for k in ("dialog_title", "dialog_info", "dialog_button1", "dialog_button2")))
 
-def dialog_choice(stage, dialog):
+
+def tutorial_case(name):
+    return clean(name) in ("кейс 'бомжа'", "кейс бомжа")
+
+
+def dialog_choice(stage, dialog, food_max_cost=580):
     if not active_dialog(dialog):
         return None
     title = clean(dialog.get("dialog_title"))
@@ -82,22 +118,27 @@ def dialog_choice(stage, dialog):
     if any(skip_label(x) for x in (title, body, first, second)):
         return None
     style = dialog.get("dialog_style")
+    if stage == "kiosk":
+        row = food_dialog_row(title, body, style, first, food_max_cost)
+        return {"r": 1, "l": row} if row is not None else None
     if stage in BUY_TASKS and title == SHOP_TITLE and first == "купить" and style in (2,4,5):
         rows = body.replace("\r\n","\n").split("\n")
         if style == 5:
             rows = rows[1:]
         matches = []
         for i, row in enumerate(rows):
-            name = clean(row.split("\t")[0])
-            name = re.sub(r"^\d+[.)]\s*", "", name)
-            # Some servers put the price into the same column.
-            name = re.sub(r"\s+\d[\d ]*\s*(?:руб(?:лей)?|₽)\.?$", "", name).strip()
-            if name in BUY_TASKS[stage]:
-                matches.append(i)
+            line = re.sub(r"^\d+[.)]\s*", "", clean(row))
+            for product in BUY_TASKS[stage]:
+                if not line.startswith(product + " "):
+                    continue
+                price = PRICE.fullmatch(line[len(product):].strip())
+                if price and int(price[1]) > 0:
+                    matches.append(i)
         if len(matches) == 1:
             return {"r":1,"l":matches[0]}
     if style == 0 and stage == "canister" and title == "покупка канистры":
-        if first == "да" and second == "нет" and "канистра" in clean(body) and "купить" in clean(body):
+        if (first == "да" and second == "нет" and "канистра" in clean(body) and "купить" in clean(body)
+                and re.search(r"\b500\s*(?:руб(?:лей)?\b|₽)", clean(body))):
             return {"r":1,"i":""}
     if style == 0 and stage == "uniform" and title == "работа шахтера":
         if first == "да" and second == "нет" and "устроиться" in clean(body) and "шахтер" in clean(body):
@@ -105,8 +146,11 @@ def dialog_choice(stage, dialog):
     if style == 0 and stage in ("deliver_ore","quit_mine") and title == "рабочий день - завершен":
         if first == "хорошо" and "рабочий день" in clean(body):
             return {"r":1,"i":""}
-    if stage == "gift" and style == 0 and title == "награда" and first == "отлично":
-        if "награду за прохождение обучения" in clean(body):
+    if style == 0 and title == "награда" and first == "отлично":
+        if (stage in ("return_final", "gift") and "награду за прохождение этапа обучения" in clean(body)
+                and "кейс" in clean(body) and "бомжа" in clean(body)):
+            return {"r":1,"i":""}
+        if stage == "gift" and "награду за прохождение обучения" in clean(body):
             return {"r":1,"i":""}
     return None
 
@@ -188,11 +232,10 @@ class StoryActions:
         self.gps = LiveGPSDriver()
         self.mine = MineController()
         self.fuel_requested = False
+        self.answered_dialog = None
+        self.order_file = None
         self.case_requested = False
         self.case_collected = False
-        self.case_menu = []
-        self.prizes = []
-        self.inventory_items = []
         self.disconnected = False
 
     @classmethod
@@ -208,12 +251,9 @@ class StoryActions:
             self.stage = stage
             self.sent = self.sent_by_stage.setdefault(stage, set())
             self.route = None
-            self.status = "Ожидание интерфейса: "+str(stage)
-            if stage != "gift":
-                self.case_menu = []
-                self.prizes = []
-            if stage != "medkit_use":
-                self.inventory_items = []
+            self.status = STAGE_STATUS.get(stage, "Жду метку задания")
+            if stage in ("approach", "return_first") and self.order_file is not None:
+                self.order_file.unlink(missing_ok=True)
 
     def disconnect(self):
         self.disconnected = True
@@ -223,25 +263,72 @@ class StoryActions:
             return None
         self.sent.add(key) # no repeated purchase even if outcome is uncertain
         try:
+            if key == "food_buy" and self.order_file is not None:
+                # Reserve before handing off to the game. A transport error may
+                # otherwise cause a second order on the next manual login.
+                try:
+                    self.order_file.touch(exist_ok=False)
+                except FileExistsError:
+                    self.status = "Киоск · ранее уже был запрос, проверьте покупку в игре"
+                    return self.status
             result = action()
+            if key == "food_buy" and result is False and self.order_file is not None:
+                self.order_file.unlink(missing_ok=True)
         except Exception as exc:
-            self.status = label+": ошибка "+type(exc).__name__+"; повтор отключён"
+            self.status = label+" · ошибка "+type(exc).__name__+", повтор отключён"
             return self.status
-        self.status = label+(": запрос отклонён; повтор отключён" if result is False
-                           else ": запрос отправлен, ждём подтверждения сервера")
+        self.status = label+(" · запрос отклонён, повтор отключён" if result is False
+                           else " · запрос отправлен, жду подтверждения")
         return self.status
 
+    def pending_dialog(self, dialog):
+        # GetDialog returns the last snapshot even after a successful response.
+        return active_dialog(dialog) and dialog != self.answered_dialog
+
     def tick_dialog(self, api, stage, dialog):
-        if self.disconnected:
+        if self.disconnected or not self.pending_dialog(dialog):
             return None
         self.enter(stage)
-        choice = dialog_choice(stage, dialog)
+        choice = dialog_choice(stage, dialog, self.config.get("food_max_cost", 580))
         if choice is None:
+            self.status = "Открыт другой диалог, проверьте «Диалоги»"
             return None
-        # Re-read the active dialog before sending. Never answer a stale dialog.
-        if api.GetDialog()!=dialog:
+        key = "dialog"
+        if stage == "kiosk":
+            key = "food_buy"
+        elif "награду за прохождение этапа обучения" in clean(dialog.get("dialog_info")):
+            key = "intermediate_reward"
+        if key in self.sent or api.GetDialog() != dialog:
             return None
-        return self._once("dialog", lambda: api.SendDialogResponse(**choice), "Диалог "+stage)
+        def respond():
+            result = api.SendDialogResponse(**choice)
+            if result is not False:
+                self.answered_dialog = dict(dialog)
+            return result
+        return self._once(key, respond, "Выбор еды" if stage == "kiosk" else
+                          "Ответ в меню «" + str(dialog.get("dialog_title", ""))[:40] + "»")
+
+    def tick_shop(self, api, stage, labels, position, ready):
+        if self.disconnected or stage not in BUY_TASKS or not ready or not valid_point(position):
+            return None
+        self.enter(stage)
+        if "dialog" in self.sent or api.getbottargetposition() is not None:
+            return None
+        # The command is visible on the counter's 3D label at 02:01 of part 1.
+        counters = [l["position"] for l in labels if isinstance(l, dict)
+                    and clean(l.get("text")) in ("список товаров введите /buy", "список товаров введите: /buy")
+                    and valid_point(l.get("position")) and math.dist(position, l["position"]) <= 15]
+        if len(counters) != 1:
+            self.status = "24/7 · ищу надпись «Список товаров» с /buy"
+            return None
+        x, y, z = counters[0]
+        if abs(position[2] - z) > 3:
+            return None
+        if math.dist(position[:2], (x, y)) > 1.5:
+            return self._once("counter", lambda: api.MoveToCoord(x, y, position[2], mode="walk",
+                              randomization=0, stop_on_dialog=True, completion_distance=0.6),
+                              "Подход к прилавку 24/7")
+        return self._once("shop", lambda: api.sendchat("/buy"), "Открытие магазина 24/7")
 
     def tick_inventory(self, api, stage, items, inventory_open):
         if self.disconnected or stage not in ITEM_TASKS:
@@ -259,32 +346,62 @@ class StoryActions:
                           "Использование: "+name)
 
     def tick_food(self, api, stage, menu):
-        """Only an open kiosk menu with unambiguous named, priced options."""
         if self.disconnected or stage != "kiosk" or not isinstance(menu, list):
             return None
         self.enter(stage)
-        cap = self.config.get("food_max_cost", 100)
-        if type(cap) is not int or cap <= 0:
+        choice = food_choice(menu, self.config.get("food_max_cost", 580))
+        if choice is None:
+            self.status = "Киоск · нет подходящей еды с ID и ценой в пределах лимита"
             return None
-        options = [i for i in menu if isinstance(i, dict)
-                   and clean(i.get("name")) in ("хот-дог","чебурек","пирожок","сосиска в тесте","кофе","чай")
-                   and type(i.get("id")) is int and i["id"] > 0
-                   and type(i.get("price")) is int and 0 < i["price"] <= cap
-                   and i.get("currency") == "RUB_GAME"]
-        if not options:
-            self.status = "Меню киоска: нет подтверждённых цен и ID"
+        price, item_id, name = choice
+        return self._once("food_buy", lambda: api.setbotfood(item_id),
+                          f"Киоск · {name}, {price} ₽")
+
+    def tick_kiosk(self, api, run, icons, labels, checkpoint, ready, blocked=False, current=None):
+        if self.disconnected:
             return None
-        # Buy the least expensive food (not drinks) if available.
-        foods = [i for i in options if clean(i["name"]) not in ("кофе","чай")]
-        if not foods:
+        self.enter("kiosk")
+        before = self.status
+        generation = run.generation
+        now = time.monotonic()
+        dialog = api.GetDialog()
+        if blocked or self.pending_dialog(dialog) or run.open or run.closed or "food_buy" in self.sent:
+            run.stop(api)
+        if generation != run.generation or (current and not current()):
             return None
-        item = min(foods, key=lambda x:(x["price"],x["id"]))
-        return self._once("food_buy",lambda:api.setbotfood(item["id"]),"Покупка еды: "+item["name"])
+        if "food_buy" in self.sent:
+            if run.buy_at is not None and now - run.buy_at >= 10 and "запрос отправлен" in self.status:
+                self.status = "Киоск · задание не сменилось, повтор покупки отключён"
+        elif blocked:
+            self.status = "Киоск · жду завершения диалога NPC"
+        elif self.pending_dialog(dialog):
+            self.tick_dialog(api, "kiosk", dialog)
+        elif run.open:
+            if run.rows is not None:
+                self.tick_food(api, "kiosk", run.rows)
+            elif now - run.opened_at < 3:
+                self.status = "Киоск · меню открыто, жду список блюд"
+            else:
+                item_id = self.config.get("food_client_choice")
+                # Bare SHOP_FOOD opens a client-side menu with no price data.
+                # 8 in the shipped config is the PyRakBR example, not a row number.
+                cap = self.config.get("food_max_cost", 580)
+                if (run.plain and type(item_id) is int and item_id > 0 and type(cap) is int and cap >= 580):
+                    self._once("food_buy", lambda: api.setbotfood(item_id),
+                               f"Киоск · ID {item_id} из настроек, цена не передана")
+                else:
+                    self.status = "Киоск · список блюд не распознан, см. «Интерфейсы»"
+        elif run.closed:
+            self.status = "Киоск · меню закрыто до выбора еды"
+        else:
+            self.status = run.approach(api, icons, labels, checkpoint, ready, now)
+        if "food_buy" in self.sent and run.buy_at is None:
+            run.buy_at = now
+        run.status = self.status
+        return self.status if before != self.status else None
 
     def tick_styling(self, api, stage, menu, ready):
-        """Apply the free black preset shown in the tutorial.
-        Menu and methods are a test-server adapter contract, not wire IDs.
-        """
+        """Apply the free black preset shown in the tutorial."""
         if self.disconnected or stage != "drive_style" or not ready:
             return None
         self.enter(stage)
@@ -295,6 +412,7 @@ class StoryActions:
             return None
         colors = menu.get("colors")
         if not isinstance(colors, list):
+            self.status = "Стайлинг · жду список готовых цветов"
             return None
         matches = [c for c in colors if isinstance(c, dict)
                    and c.get("rgb") == [0, 0, 0]
@@ -312,9 +430,15 @@ class StoryActions:
         if "style_buy" in self.sent:
             return None
         if type(menu.get("selected_id")) is not int or menu["selected_id"] != color_id:
+            if isinstance(api, MenuControls) and not api.ready("color", color_id):
+                self.status = "Стайлинг · нет доступной кнопки чёрного цвета"
+                return None
             return self._once("style_select", lambda: select(color_id), "Выбор чёрного цвета")
         if type(menu.get("total")) is not int or menu["total"] != 0:
             self.status = "Стайлинг: стоимость не равна 0"
+            return None
+        if isinstance(api, MenuControls) and not api.ready("buy", color_id):
+            self.status = "Стайлинг · нет доступной кнопки «Купить»"
             return None
         return self._once("style_buy", lambda: buy(color_id, 0), "Покупка чёрного цвета")
 
@@ -327,8 +451,12 @@ class StoryActions:
             return None
         quote = fuel_quote(menu, self.config.get("fuel_max_cost", 5000))
         pay = getattr(api, "pay_story_fuel", None)
-        if quote is None or not callable(pay) or menu.get("open", True) is not True:
-            self.status = "АЗС: ожидается проверенное меню и адаптер оплаты"
+        if not callable(pay) or not isinstance(menu, dict) or menu.get("open", True) is not True:
+            self.status = "АЗС · жду меню с кнопкой оплаты"
+            return None
+        if quote is None:
+            self.status = ("АЗС · выберите объём топлива в игре" if menu.get("liters") == 0 else
+                           "АЗС · нет подтверждённых литров и суммы в пределах лимита")
             return None
         grade, liters, total = quote
         # A newer adapter exposes the actual current selection separately.
@@ -338,13 +466,29 @@ class StoryActions:
             if not callable(select):
                 self.status = "АЗС: нет адаптера выбора рекомендованного топлива"
                 return None
+            if isinstance(api, MenuControls) and not api.ready("grade", grade):
+                self.status = "АЗС · нет доступной кнопки для " + grade
+                return None
             return self._once("fuel_select", lambda: select(grade),
                               "Выбор рекомендованного топлива " + grade)
-        if menu.get("open", True) is not True:
+        if isinstance(api, MenuControls) and (menu.get("selected") != grade or not api.ready("pay", grade)):
+            self.status = "АЗС · жду выбранное топливо и кнопку «Оплатить»"
             return None
         self.fuel_requested = True
         return self._once("fuel_pay", lambda: pay(grade,liters,total),
                           "Заправка "+grade+", "+str(liters)+" л")
+
+    def tick_reward(self, api, stage, rewards):
+        if self.disconnected or stage != "gift":
+            return None
+        self.enter(stage)
+        matches = [r["id"] for r in rewards if isinstance(r, dict) and tutorial_case(r.get("name"))
+                   and type(r.get("id")) is int and r["id"] > 0]
+        if len(matches) != 1 or api.get_rewards() != rewards:
+            self.status = "Подарок · жду подтверждённый учебный кейс"
+            return None
+        return self._once("take_reward", lambda: api.take_reward(reward_id=matches[0]),
+                          "Получение учебного кейса")
 
     def tick_case(self, api, stage, available_cases, prize_ids):
         if self.disconnected or stage!="gift":
@@ -352,9 +496,6 @@ class StoryActions:
         self.enter(stage)
         # ID must match the specific tutorial gift and be present in owned cases.
         case_id=self.config.get("tutorial_case_id")
-        if type(case_id) is not int or case_id<=0:
-            self.status="ID учебного кейса не подтверждён"
-            return None
         if self.case_requested:
             if (not self.case_collected and isinstance(prize_ids,list) and prize_ids
                 and all(type(p) is int and p>0 for p in prize_ids)):
@@ -362,8 +503,17 @@ class StoryActions:
                 return self._once("case_collect",lambda:api.CaseCollectReward(prize_ids),
                                   "Получение награды кейса")
             return None
+        if case_id is None:
+            named = [c.get("case_id") for c in available_cases if isinstance(c, dict)
+                     and tutorial_case(c.get("name"))]
+            case_id = named[0] if len(named) == 1 else None
+        if type(case_id) is not int or case_id <= 0:
+            self.status = "Кейсы · нет ID учебного кейса с подтверждённым названием"
+            return None
         matches=[c for c in available_cases if isinstance(c,dict)
-                 and c.get("case_id")==case_id and type(c.get("count")) is int and c["count"]>0]
+                 and type(c.get("case_id")) is int and c["case_id"] == case_id
+                 and not c.get("paid") and c.get("price", 0) == 0
+                 and type(c.get("count")) is int and c["count"]>0]
         if len(matches)!=1:
             self.status="Учебный кейс отсутствует среди принадлежащих игроку кейсов"
             return None
@@ -408,6 +558,9 @@ class StoryActions:
                 return None
             note = self.mine.tick(api, stage, state)
             self.status = self.mine.status
+            if (isinstance(api, MenuControls) and state.get("phase") == "timing"
+                    and not isinstance(state.get("press"), dict)):
+                self.status = "Раскопка руды · кнопка не передана движку"
             return note
         if not ready or api.getbottargetposition() is not None or not valid_point(position):
             return None

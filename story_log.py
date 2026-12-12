@@ -43,6 +43,8 @@ def format_story_log(number, info, details, alive, compact=False):
         lines.append(("Причина: " if problem else "Действие: " if alive else "Последнее действие: ")
                      + clean(action, 65 if compact else 250))
     if not compact:
+        if p.get("stage_id") == "kiosk" and details.get("story_kiosk"):
+            lines.append(clean(details["story_kiosk"], 130))
         if p.get("next_task"):
             lines.append("Следующее задание (по записи): " + clean(p["next_task"], 250))
         trace = details.get("tutorial_trace")

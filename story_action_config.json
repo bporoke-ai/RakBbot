@@ -4,7 +4,8 @@
   "routes": {},
   "canister_item": null,
   "repair_item": null,
-  "food_max_cost": 100,
+  "food_max_cost": 580,
+  "food_client_choice": 8,
   "fuel_max_cost": 5000,
   "mine_adapter": {
     "enabled": false,
