@@ -201,7 +201,6 @@ class KioskRun:
         self.food_hint = None
         self.guide_id = None
         self.guide_open = False
-        self.hand_menu_until = 0.0
         self.guide_close_sent = False
         self.guide_close_confirmed = False
         self.retry_after_guide = False
@@ -306,8 +305,6 @@ class KioskRun:
         self.guide_open = True
         self.guide_id = guide_id
         self.guide_close_confirmed = False
-        food_guide = guide_id in (FOOD_GUIDE_ID, str(FOOD_GUIDE_ID))
-        self.hand_menu_until = time.monotonic() + MENU_TIMEOUT if food_guide else 0.0
         self.generation += 1
         return f"Киоск · получена подсказка {KIOSK_GUIDE_INTERFACE}, ID {guide_id}"
 

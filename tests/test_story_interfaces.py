@@ -214,11 +214,10 @@ class KioskTests(unittest.TestCase):
         self.run_state.requests.update({("interact", 2049), ("interact", 18)})
         with patch("time.monotonic", return_value=0):
             self.run_state.receive_guide({"o": 1, "id": 23})
-        with patch("time.monotonic", return_value=4):
             self.tick()
         self.api.close_interface.assert_called_once_with(87)
 
-    def test_hand_opens_menu_after_guide_without_another_action(self):
+    def test_hand_opens_menu_after_closing_guide(self):
         self.api.getbotposition.return_value = PATH[-1]
         with patch("time.monotonic", return_value=10):
             self.tick()
@@ -226,29 +225,31 @@ class KioskTests(unittest.TestCase):
             self.tick()
             self.run_state.receive_guide({"o": 1, "id": 23})
             self.tick()
+        self.api.close_interface.assert_called_once_with(87)
+        self.api.setbotfood.assert_not_called()
         with patch("time.monotonic", return_value=13):
             self.run_state.receive({"o": 1, "items": FOOD})
             self.tick()
             self.tick()
         self.api.pickup_interact.assert_called_once_with(18)
-        self.api.close_interface.assert_not_called()
+        self.api.close_interface.assert_called_once_with(87)
         self.api.setbotfood.assert_called_once_with(42)
 
-    def test_repeated_guide_does_not_extend_wait_for_food_menu(self):
+    def test_repeated_guide_does_not_send_a_second_close(self):
         with patch("time.monotonic", return_value=10):
             self.run_state.receive_guide({"o": 1, "id": "23"})
             self.tick()
         with patch("time.monotonic", return_value=13):
             self.run_state.receive_guide({"o": 1, "id": "23"})
             self.tick()
-        self.api.close_interface.assert_not_called()
+        self.api.close_interface.assert_called_once_with(87)
         with patch("time.monotonic", return_value=15):
             self.tick()
             self.tick()
         self.api.close_interface.assert_called_once_with(87)
         self.api.setbotfood.assert_not_called()
 
-    def test_food_menu_received_before_worker_tick_takes_priority_over_guide_timeout(self):
+    def test_food_menu_received_before_worker_tick_takes_priority_over_guide(self):
         with patch("time.monotonic", return_value=10):
             self.run_state.receive_guide({"o": 1, "id": 23})
         with patch("time.monotonic", return_value=16):
