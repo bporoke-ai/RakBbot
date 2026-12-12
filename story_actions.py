@@ -382,7 +382,8 @@ class StoryActions:
         hint = run.food_hint
         notice_at = run.food_notice_at
         guide_pending = run.guide_open and "kiosk_guide_close" not in self.sent
-        if (blocked or pending_dialog or run.open or run.closed or hint or guide_pending
+        waiting_for_menu = now < run.hand_menu_until
+        if (blocked or pending_dialog or run.open or run.closed or hint or guide_pending or waiting_for_menu
                 or notice_at is not None or "food_buy" in self.sent):
             run.stop(api)
         if generation != run.generation or (current and not current()):
@@ -394,14 +395,6 @@ class StoryActions:
             self.status = "Киоск · жду завершения диалога NPC"
         elif pending_dialog:
             self.tick_dialog(api, "kiosk", dialog)
-        elif guide_pending:
-            self._once("kiosk_guide_close", lambda: run.dismiss_guide(api, now),
-                       f"Киоск · закрытие подсказки {KIOSK_GUIDE_INTERFACE}, ID {run.guide_id}")
-        elif hint and hint == run.food_hint and "food_hint" not in self.sent:
-            hint_type, hint_id, button = hint
-            self._once("food_hint", lambda: api.send_notification_response(
-                notification_type=hint_type, notification_s=hint_id, button=button),
-                "Киоск · подсказка «Еда и голод»")
         elif run.open or (not run.closed and notice_at is not None):
             if run.rows is not None:
                 self.tick_food(api, "kiosk", run.rows)
@@ -422,6 +415,16 @@ class StoryActions:
                     self.status = "Киоск · список блюд не распознан, см. «Интерфейсы»"
         elif run.closed:
             self.status = "Киоск · меню закрыто до выбора еды"
+        elif hint and hint == run.food_hint and "food_hint" not in self.sent:
+            hint_type, hint_id, button = hint
+            self._once("food_hint", lambda: api.send_notification_response(
+                notification_type=hint_type, notification_s=hint_id, button=button),
+                "Киоск · подсказка «Еда и голод»")
+        elif waiting_for_menu:
+            self.status = "Киоск · появилась подсказка «Еда и голод», жду меню ларька"
+        elif guide_pending:
+            self._once("kiosk_guide_close", lambda: run.dismiss_guide(api, now),
+                       f"Киоск · закрытие подсказки {KIOSK_GUIDE_INTERFACE}, ID {run.guide_id}")
         else:
             self.status = run.approach(api, icons, labels, checkpoint, ready, now)
         if "food_buy" in self.sent and run.buy_at is None:

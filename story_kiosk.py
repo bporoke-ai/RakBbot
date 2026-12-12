@@ -201,6 +201,7 @@ class KioskRun:
         self.food_hint = None
         self.guide_id = None
         self.guide_open = False
+        self.hand_menu_until = 0.0
         self.food_guide_point = None
         self.guide_close_sent = False
         self.guide_close_confirmed = False
@@ -309,14 +310,16 @@ class KioskRun:
         self.guide_close_confirmed = False
         # Record where the normal button opened guide 23. The temporary quest
         # marker may disappear at that point, while the counter stays in reach.
-        if (guide_id in (FOOD_GUIDE_ID, str(FOOD_GUIDE_ID)) and self.last_button == CONTEXT_INTERACTION
+        food_guide = guide_id in (FOOD_GUIDE_ID, str(FOOD_GUIDE_ID))
+        self.hand_menu_until = time.monotonic() + MENU_TIMEOUT if food_guide else 0.0
+        if (food_guide and self.last_button == CONTEXT_INTERACTION
                 and self.last_pickup is not None and self.standing_at is not None):
             self.food_guide_point = self.standing_at
         self.generation += 1
         return f"Киоск · получена подсказка {KIOSK_GUIDE_INTERFACE}, ID {guide_id}"
 
     def dismiss_guide(self, api, now):
-        if not self.guide_open:
+        if not self.guide_open or self.open or self.closed or self.food_notice_at is not None:
             return False
         menu_packets = self.menu_packets
         food_guide = self.guide_id in (FOOD_GUIDE_ID, str(FOOD_GUIDE_ID))

@@ -212,21 +212,61 @@ class KioskTests(unittest.TestCase):
         self.run_state.standing_at = PATH[-1]
         self.api.getbotposition.return_value = PATH[-1]
         self.run_state.requests.update({("interact", 2049), ("interact", 18)})
-        self.run_state.receive_guide({"o": 1, "id": 23})
-        with patch("time.monotonic", return_value=1):
+        with patch("time.monotonic", return_value=0):
+            self.run_state.receive_guide({"o": 1, "id": 23})
+        with patch("time.monotonic", return_value=4):
             self.tick()
         self.api.send_json.assert_called_once_with(87, {"c": 1, "id": 23})
+
+    def test_hand_opens_menu_after_guide_without_another_action(self):
+        self.api.getbotposition.return_value = PATH[-1]
+        with patch("time.monotonic", return_value=10):
+            self.tick()
+        with patch("time.monotonic", return_value=11):
+            self.tick()
+            self.run_state.receive_guide({"o": 1, "id": 23})
+            self.tick()
+        with patch("time.monotonic", return_value=13):
+            self.run_state.receive({"o": 1, "items": FOOD})
+            self.tick()
+            self.tick()
+        self.api.pickup_interact.assert_called_once_with(18)
+        self.api.send_json.assert_not_called()
+        self.api.setbotfood.assert_called_once_with(42)
+
+    def test_repeated_guide_does_not_extend_wait_for_food_menu(self):
+        with patch("time.monotonic", return_value=10):
+            self.run_state.receive_guide({"o": 1, "id": "23"})
+            self.tick()
+        with patch("time.monotonic", return_value=13):
+            self.run_state.receive_guide({"o": 1, "id": "23"})
+            self.tick()
+        self.api.send_json.assert_not_called()
+        with patch("time.monotonic", return_value=15):
+            self.tick()
+            self.tick()
+        self.api.send_json.assert_called_once_with(87, {"c": 1, "id": "23"})
+        self.api.setbotfood.assert_not_called()
+
+    def test_food_menu_received_before_worker_tick_takes_priority_over_guide_timeout(self):
+        with patch("time.monotonic", return_value=10):
+            self.run_state.receive_guide({"o": 1, "id": 23})
+        with patch("time.monotonic", return_value=16):
+            self.run_state.receive({"o": 1, "items": FOOD})
+            self.tick()
+        self.api.setbotfood.assert_called_once_with(42)
+        self.api.send_json.assert_not_called()
 
     def test_disappearing_pickup_after_food_guide_allows_one_button_and_no_blind_purchase(self):
         self.receive_food_guide_after_button()
         self.api.getallpickups.return_value = {}
-        with patch("time.monotonic", return_value=2):
-            self.tick()
-        self.api.pickup_interact.assert_not_called()
         with patch("time.monotonic", return_value=5):
             self.tick()
+        self.api.pickup_interact.assert_not_called()
+        with patch("time.monotonic", return_value=8):
             self.tick()
-        with patch("time.monotonic", return_value=12):
+            self.tick()
+        with patch("time.monotonic", return_value=15):
             self.tick()
         self.api.pickup_interact.assert_called_once_with(18)
         self.api.setbotfood.assert_not_called()
@@ -235,24 +275,24 @@ class KioskTests(unittest.TestCase):
     def test_food_guide_prefers_actual_food_rows(self):
         self.receive_food_guide_after_button()
         self.run_state.receive({"o": 1, "items": FOOD})
-        with patch("time.monotonic", return_value=5):
+        with patch("time.monotonic", return_value=8):
             self.tick()
         self.api.setbotfood.assert_called_once_with(42)
 
     def test_food_guide_without_live_pickup_removal_does_not_authorize_purchase(self):
         self.receive_food_guide_after_button()
         self.api.getallpickups.return_value = {2049: {}}
-        with patch("time.monotonic", return_value=5):
+        with patch("time.monotonic", return_value=8):
             self.tick()
         self.api.setbotfood.assert_not_called()
 
     def test_food_guide_requires_original_counter_position_and_current_quest(self):
         self.receive_food_guide_after_button()
         self.api.getbotposition.return_value = (0, 0, 0)
-        with patch("time.monotonic", return_value=5):
+        with patch("time.monotonic", return_value=8):
             self.tick()
         self.api.getbotposition.return_value = PATH[-1]
-        with patch("time.monotonic", return_value=6):
+        with patch("time.monotonic", return_value=9):
             self.tick(current=lambda: False)
         self.api.pickup_interact.assert_not_called()
         self.api.setbotfood.assert_not_called()
@@ -260,11 +300,11 @@ class KioskTests(unittest.TestCase):
     def test_food_guide_does_not_override_purchase_config_or_explicit_close(self):
         self.receive_food_guide_after_button()
         self.actions.config["food_client_choice"] = None
-        with patch("time.monotonic", return_value=5):
+        with patch("time.monotonic", return_value=8):
             self.tick()
         self.actions.config["food_client_choice"] = 8
         self.run_state.receive({"c": 1})
-        with patch("time.monotonic", return_value=6):
+        with patch("time.monotonic", return_value=9):
             self.tick()
         self.api.setbotfood.assert_not_called()
 
