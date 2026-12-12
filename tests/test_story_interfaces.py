@@ -217,16 +217,19 @@ class KioskTests(unittest.TestCase):
             self.tick()
         self.api.send_json.assert_called_once_with(87, {"c": 1, "id": 23})
 
-    def test_food_guide_after_pickup_disappears_enables_configured_choice(self):
+    def test_disappearing_pickup_after_food_guide_allows_one_button_and_no_blind_purchase(self):
         self.receive_food_guide_after_button()
         self.api.getallpickups.return_value = {}
         with patch("time.monotonic", return_value=2):
             self.tick()
-        self.api.setbotfood.assert_not_called()
+        self.api.pickup_interact.assert_not_called()
         with patch("time.monotonic", return_value=5):
             self.tick()
             self.tick()
-        self.api.setbotfood.assert_called_once_with(8)
+        with patch("time.monotonic", return_value=12):
+            self.tick()
+        self.api.pickup_interact.assert_called_once_with(18)
+        self.api.setbotfood.assert_not_called()
         self.api.close_interface.assert_not_called()
 
     def test_food_guide_prefers_actual_food_rows(self):
@@ -251,6 +254,7 @@ class KioskTests(unittest.TestCase):
         self.api.getbotposition.return_value = PATH[-1]
         with patch("time.monotonic", return_value=6):
             self.tick(current=lambda: False)
+        self.api.pickup_interact.assert_not_called()
         self.api.setbotfood.assert_not_called()
 
     def test_food_guide_does_not_override_purchase_config_or_explicit_close(self):
@@ -481,6 +485,14 @@ class KioskTests(unittest.TestCase):
         text = format_story_log(1, {"online": True}, details, True)
         self.assertIn("Вход в точку ID 2049 · доставка подтверждена", text)
         self.assertIn("Пакетов меню от игры · 0", text)
+
+    def test_food_choice_is_traced_before_engine_send(self):
+        order = Mock()
+        order.attach_mock(self.api.setbotfood, "send")
+        self.actions.trace_food_request = order.trace
+        self.run_state.receive({"o": 1, "items": FOOD})
+        self.tick()
+        self.assertEqual([c[0] for c in order.mock_calls], ["trace", "send"])
 
 
 class OtherMenus(unittest.TestCase):

@@ -51,16 +51,24 @@ def format_story_log(number, info, details, alive, compact=False):
             counts = details.get("kiosk_menu_events")
             if isinstance(counts, list) and len(counts) == 2:
                 lines.append(f"Пакетов меню от игры · {counts[0]}, передано обработчику · {counts[1]}")
+            guide = details.get("kiosk_guide")
+            if guide and guide.get("sent"):
+                status = ("игра прислала закрытие" if guide.get("confirmed")
+                          else "запрос закрытия отправлен, ответа игры нет")
+                lines.append(f"Подсказка {clean(guide.get('id'), 48)} · {status}")
             transport = (details.get("tutorial_transport") or {}).get("packets") or {}
             for name, request in transport.items():
                 if not name.startswith("kiosk_"):
                     continue
                 _, method, pickup_id = name.split("_", 2)
-                action = {"pickup": "Вход в точку", "guide": "Закрытие подсказки"}.get(method, "Взаимодействие")
+                action = {"pickup": "Вход в точку", "guide": "Закрытие подсказки",
+                          "repeat": "Нажатие после подсказки", "food": "Выбор блюда"}.get(method, "Взаимодействие")
                 if request.get("ack_at"):
                     result = "доставка подтверждена"
                 elif request.get("transport_at"):
                     result = "отправлено, жду подтверждения доставки"
+                elif request.get("queued_at"):
+                    result = "поставлено в очередь"
                 else:
                     result = "передано движку, отправка не зафиксирована"
                 lines.append(f"• {action} ID {pickup_id} · {result}")

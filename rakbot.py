@@ -268,6 +268,12 @@ def worker(profile, mode, tutorial=False, stats=False, levelup=False, cbt2=False
     tutorial_npc_answered = None
     tutorial_trace = deque(maxlen=80)
     transport_diagnostics = TutorialTransportDiagnostics()
+    if story_actions is not None:
+        def trace_food_request(item_id):
+            payload = build_json_packet(InterfaceID.SHOP_FOOD, {"t": 1, "r": item_id})
+            transport_diagnostics.watch(payload, f"kiosk_food_{item_id}")
+
+        story_actions.trace_food_request = trace_food_request
     npc_keys = set()
     frozen = None
     checkpoint = None
@@ -558,10 +564,12 @@ def worker(profile, mode, tutorial=False, stats=False, levelup=False, cbt2=False
             raise
 
     def send_kiosk_request(api, action, pickup_id):
-        rpc = "picked_up_interact" if action == "interact" else "picked_up_pickup"
+        method = "pickup" if action == "pickup" else "interact"
+        rpc = "picked_up_pickup" if method == "pickup" else "picked_up_interact"
+        label = "repeat" if action == "interact_after_guide" else action
         transport_diagnostics.watch(PacketBuilder.rpc_build(rpc, pickup_id),
-                                    f"kiosk_{action}_{pickup_id}")
-        send_interaction(api, pickup_id, "Ларёк", action)
+                                    f"kiosk_{label}_{pickup_id}")
+        send_interaction(api, pickup_id, "Ларёк", method)
 
     def manual_interaction(api, target=None):
         with lock:
@@ -670,6 +678,12 @@ def worker(profile, mode, tutorial=False, stats=False, levelup=False, cbt2=False
     def on_cinematic_stop_queued(api, interface_id, data):
         if tutorial and data == {"t": 1}:
             transport_diagnostics.mark("cinematic_stop", "queued_at")
+
+    @emitter.on("onSendJSON", key=InterfaceID.SHOP_FOOD, sync=True)
+    def on_food_queued(api, interface_id, data):
+        if (kiosk_run is not None and isinstance(data, dict) and data.get("t") == 1
+                and type(data.get("r")) is int):
+            transport_diagnostics.mark(f"kiosk_food_{data['r']}", "queued_at")
 
     # PyRakBR calls onReceivePacket before attempting to decode the interface JSON.
     @emitter.on("onReceivePacket", key=0x1B, sync=True)
@@ -1264,6 +1278,9 @@ def worker(profile, mode, tutorial=False, stats=False, levelup=False, cbt2=False
                        "story_action_status": action_status,
                        "story_kiosk": kiosk_summary,
                        "kiosk_target": kiosk_run.target_status if kiosk_run is not None else None,
+                       "kiosk_guide": ({"id": kiosk_run.guide_id, "sent": kiosk_run.guide_close_sent,
+                                        "confirmed": kiosk_run.guide_close_confirmed}
+                                       if kiosk_run is not None and kiosk_run.guide_id is not None else None),
                        "last_interaction": last_interaction,
                        "kiosk_menu_events": ([kiosk_run.menu_packets, kiosk_run.menu_events]
                                              if kiosk_run is not None else None),
