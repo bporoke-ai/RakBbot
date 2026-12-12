@@ -14,13 +14,14 @@ from pathlib import Path, PurePosixPath
 from tempfile import TemporaryDirectory
 from urllib.request import urlopen
 from zipfile import ZipFile
+from game_interaction import CONTEXT_INTERACTION, InteractionReply, nearby_interaction_points
 from transport_diagnostics import TutorialTransportDiagnostics
 from levelup import LevelUpWalker
 from story_guard import StoryGuard, skip_label
 from story_actions import StoryActions, foreman_answer, ITEM_TASKS, BUY_TASKS
 from story_interfaces import StoryMenus
 from story_kiosk import FOOD_GUIDE_ID, KIOSK_GUIDE_INTERFACE, KioskRun, START as KIOSK_START, decode_food_rows
-from story_gps import GPSFeed, DRIVE_TASKS
+from story_gps import GPSFeed, DRIVE_TASKS, point as world_point
 from story_mine_adapter import MineAdapter
 from slava_routes import APPROACH_TASK, SpawnApproach
 from tutorial import (SLAVA_TASKS, WALK_TASKS, normalize, npc_answer, walk_target,
@@ -252,6 +253,10 @@ def worker(profile, mode, tutorial=False, stats=False, levelup=False, cbt2=False
     unknown_ui = deque(maxlen=15)
     interface_events = deque(maxlen=20)
     interaction_events = deque(maxlen=20)
+    interaction_reply = InteractionReply()
+    private_interfaces = {InterfaceID.AUTH, InterfaceID.SPAWN_SELECT, getattr(InterfaceID, "PASSWORD", 50)}
+    background_interfaces = {InterfaceID.QUEST_TASK, InterfaceID.NOTIFICATION, InterfaceID.CALL_NOTIFICATION,
+                             InterfaceID.CINEMATIC}
     unknown_rpcs = {}
     tutorial_task = None
     world_seen = False
@@ -276,6 +281,7 @@ def worker(profile, mode, tutorial=False, stats=False, levelup=False, cbt2=False
     inventory = None
     players_view = None
     control_result = None
+    arrival_interaction = None
     character = None
     # Номер аккаунта: /mm -> «Меню игрока» -> «Статистика» -> строка «№ аккаунта: N»
     mm = {"enabled": stats, "ready_at": None, "sent_at": None, "sent": 0, "attempts": 0,
@@ -373,6 +379,8 @@ def worker(profile, mode, tutorial=False, stats=False, levelup=False, cbt2=False
     def on_game_text(api, style, duration, text):
         with lock:
             recent_text.append("GameText: " + clean(text))
+            if text:
+                interaction_reply.observe("game_text", style, "сообщение", clean(text)[:120], menu=False)
             if kiosk_run is not None:
                 kiosk_run.receive_food_notice(text)
 
@@ -380,6 +388,8 @@ def worker(profile, mode, tutorial=False, stats=False, levelup=False, cbt2=False
     def on_dialog(api, dialog_id, style, title, info, button1, button2):
         set_screen("Диалог", f"{title or ''}\n{info or ''}", (button1, button2))
         with lock:
+            if dialog_id not in (None, -1, 65535) and (title or info or button1 or button2):
+                interaction_reply.observe("dialog", dialog_id, "открытие", clean(title or "Диалог")[:120])
             if mm["enabled"] and mm["account_id"] is None:
                 mm_log(f"ДИАЛОГ id={dialog_id} style={style} [{title}] {info}")
                 mm_scan(f"{title or ''}\n{info or ''}")
@@ -395,6 +405,9 @@ def worker(profile, mode, tutorial=False, stats=False, levelup=False, cbt2=False
     def on_textdraw(api, textdraw_id, info):
         with lock:
             textdraws[textdraw_id] = (clean(info.get("text")), bool(info.get("selectable")))
+            if info.get("selectable"):
+                interaction_reply.observe("textdraw", textdraw_id, "кнопка",
+                                          clean(info.get("text") or "TextDraw")[:120])
 
     @emitter.on("OnTextDrawSetString", sync=True)
     def on_textdraw_update(api, textdraw_id, text):
@@ -414,6 +427,7 @@ def worker(profile, mode, tutorial=False, stats=False, levelup=False, cbt2=False
                   for item in choices if isinstance(item, dict)]
         set_screen("NPC", f"{name}\n{text}", labels)
         with lock:
+            interaction_reply.observe("npc", InterfaceID.NPC_DIALOG, "диалог", clean(name or "NPC")[:120])
             npc_keys.clear()
             npc_keys.update(item["key"] for item in choices if isinstance(item, dict) and type(item.get("key")) is int)
             tutorial_npc = (name, text, choices)
@@ -519,15 +533,49 @@ def worker(profile, mode, tutorial=False, stats=False, levelup=False, cbt2=False
 
     @emitter.on("OnCoordMoveEnd", sync=True)
     def on_move_end(api, movement, state):
+        nonlocal arrival_interaction
+        movement_id = movement.get("movement_id") if isinstance(movement, dict) else movement
         with lock:
             note("Движение завершено: " + clean(state))
+            if arrival_interaction is not None and movement_id == arrival_interaction["movement"]:
+                if state == "arrived":
+                    arrival_interaction["ready"] = True
+                else:
+                    arrival_interaction = None
             if tutorial:
                 tutorial_trace.append("Движение завершено: " + clean(state))
 
-    def trace_kiosk_request(action, pickup_id):
+    def send_interaction(api, target, source, method="interact", nearby=()):
+        with lock:
+            request_record = interaction_reply.start(target, source, method, nearby)
+        try:
+            action = api.SendPickup if method == "pickup" else api.pickup_interact
+            if action(target) is False:
+                raise ValueError("Игровой движок отклонил нажатие")
+        except Exception:
+            with lock:
+                interaction_reply.fail(request_record, "Игровой движок не принял нажатие")
+            raise
+
+    def send_kiosk_request(api, action, pickup_id):
         rpc = "picked_up_interact" if action == "interact" else "picked_up_pickup"
         transport_diagnostics.watch(PacketBuilder.rpc_build(rpc, pickup_id),
                                     f"kiosk_{action}_{pickup_id}")
+        send_interaction(api, pickup_id, "Ларёк", action)
+
+    def manual_interaction(api, target=None):
+        with lock:
+            in_game = spawn_options is None and (world_seen or spawn_queued or server_position is not None)
+            blocked = frozen is True
+        if not in_game or world_point(api.getbotposition()) is None:
+            raise ValueError("Персонаж ещё не появился в игре")
+        if blocked:
+            raise ValueError("Игра сейчас блокирует управление персонажем")
+        nearby = nearby_interaction_points(api)
+        if target is not None and (type(target) is not int or not any(row["id"] == target for row in nearby)):
+            raise ValueError("Эта точка больше не видна рядом с персонажем")
+        send_interaction(api, CONTEXT_INTERACTION if target is None else target,
+                         "Управление", nearby=nearby)
 
     @emitter.on("onQuestTask", sync=True)
     def on_quest(api, text):
@@ -547,7 +595,7 @@ def worker(profile, mode, tutorial=False, stats=False, levelup=False, cbt2=False
                     if (kiosk_run and kiosk_run.recorded and slava_stand is None
                             and task_key == "вернуться к дяде славе"):
                         slava_stand = KIOSK_START
-                    kiosk_run = KioskRun(slava_stand, trace_kiosk_request) if task_key == KIOSK_TASK else None
+                    kiosk_run = KioskRun(slava_stand, send_kiosk_request) if task_key == KIOSK_TASK else None
                 last_task_key = task_key
                 if task_key != APPROACH_TASK:
                     approach_after_scene = False
@@ -625,14 +673,19 @@ def worker(profile, mode, tutorial=False, stats=False, levelup=False, cbt2=False
 
     # PyRakBR calls onReceivePacket before attempting to decode the interface JSON.
     @emitter.on("onReceivePacket", key=0x1B, sync=True)
-    def on_kiosk_interface_packet(api, packet_id, payload):
-        if len(payload) < 2 or int.from_bytes(payload[:2], "little") != InterfaceID.SHOP_FOOD:
+    def on_interface_packet(api, packet_id, payload):
+        if len(payload) < 2:
             return
+        interface_id = int.from_bytes(payload[:2], "little")
         with lock:
+            tracking = interaction_reply.active()
+            if tracking and interface_id not in private_interfaces:
+                interaction_reply.observe_wire(interface_id, len(payload))
             current = kiosk_run
-            if current is None:
+            if interface_id != InterfaceID.SHOP_FOOD or (not tracking and current is None):
                 return
-            current.menu_packets += 1
+            if current is not None:
+                current.menu_packets += 1
         rows = decode_food_rows(payload)
         if rows and current is kiosk_run:
             on_ui(api, InterfaceID.SHOP_FOOD, rows)
@@ -654,7 +707,8 @@ def worker(profile, mode, tutorial=False, stats=False, levelup=False, cbt2=False
                  InterfaceID.NOTIFICATION: "Уведомление", InterfaceID.CALL_NOTIFICATION: "Боковое уведомление",
                  InterfaceID.QUEST_TASK: "Задание", InterfaceID.CINEMATIC: "Катсцена",
                  InterfaceID.DIALOG_MENU: "Диалог", InterfaceID.SHOP_FOOD: "Меню еды",
-                 InterfaceID.REWARD: "Награды"}
+                 InterfaceID.REWARD: "Награды", InterfaceID.INVENTORY: "Инвентарь",
+                 InterfaceID.CASES: "Кейсы", getattr(InterfaceID, "DONATE_MENU", 22): "Донат-меню"}
         if mm["enabled"] and mm["account_id"] is None and mm["sent"]:
             with lock:
                 mm_scan(json.dumps(data, ensure_ascii=False))
@@ -670,6 +724,10 @@ def worker(profile, mode, tutorial=False, stats=False, levelup=False, cbt2=False
                 if guide_event or (kiosk_run.guide_open and set(data) == {"o", "id"}
                                    and data["o"] == 1 and data["id"] == kiosk_run.guide_id):
                     names[interface_id] = "Подсказка у киоска"
+            tracking = interaction_reply.active() and interface_id not in private_interfaces
+            if tracking:
+                interaction_reply.observe_json(interface_id, data, names.get(interface_id), clean,
+                                               background=interface_id in background_interfaces)
             if kiosk_run is not None and interface_id == InterfaceID.SHOP_FOOD:
                 kiosk_run.receive(data)
                 if kiosk_run.open:
@@ -689,8 +747,11 @@ def worker(profile, mode, tutorial=False, stats=False, levelup=False, cbt2=False
                     or interface_id in (InterfaceID.QUEST_TASK, InterfaceID.CINEMATIC,
                                 InterfaceID.DIALOG_MENU, InterfaceID.NPC_DIALOG,
                                 InterfaceID.DIALOG_NPC)
+                    or (tracking and interface_id in names)
                     or (tutorial and interface_id in (InterfaceID.SHOP_FOOD, InterfaceID.REWARD,
-                                                      InterfaceID.NOTIFICATION, InterfaceID.CALL_NOTIFICATION))):
+                                                      InterfaceID.NOTIFICATION, InterfaceID.CALL_NOTIFICATION,
+                                                      InterfaceID.INVENTORY, InterfaceID.CASES,
+                                                      getattr(InterfaceID, "DONATE_MENU", 22)))):
                 payload = json.dumps(safe_interface_value(data), ensure_ascii=False, separators=(",", ":"))
                 if len(payload) > 2400:
                     payload = payload[:2400] + " … [сокращено]"
@@ -763,10 +824,12 @@ def worker(profile, mode, tutorial=False, stats=False, levelup=False, cbt2=False
 
     @emitter.on("onconnect", sync=True)
     def on_connected(api):
-        nonlocal network_failure, world_seen
+        nonlocal network_failure, world_seen, arrival_interaction
         with lock:
             network_failure = None
             world_seen = False
+            arrival_interaction = None
+            interaction_reply.reset()
             note("INIT_GAME получен: сетевое соединение установлено")
 
     @emitter.on("onReceiveJSON", key=InterfaceID.SPAWN_SELECT, sync=True)
@@ -786,6 +849,7 @@ def worker(profile, mode, tutorial=False, stats=False, levelup=False, cbt2=False
     def on_spawn(api):
         nonlocal spawn_queued, spawn_options, spawn_number, nearby_labels, next_label_scan, approach_after_scene
         nonlocal tutorial_walk_attempted, tutorial_walk_state, tutorial_last_point, tutorial_interaction_attempted
+        nonlocal arrival_interaction
         with lock:
             # An intro can arrive before the first spawn. Never carry it over to a respawn.
             if spawn_queued:
@@ -793,6 +857,7 @@ def worker(profile, mode, tutorial=False, stats=False, levelup=False, cbt2=False
             spawn_number += 1
             spawn_queued = True
             spawn_options = None
+            arrival_interaction = None
             nearby_labels = []
             next_label_scan = 0.0
             if normalize(tutorial_task) == APPROACH_TASK:
@@ -834,9 +899,11 @@ def worker(profile, mode, tutorial=False, stats=False, levelup=False, cbt2=False
         nonlocal tutorial_last_point, tutorial_npc, tutorial_npc_answered
         nonlocal frozen, checkpoint, inventory, character, control_result, players_view
         nonlocal race_checkpoint, nearby_labels, nearby_pickups, pickup_scan, next_label_scan, world_seen
-        nonlocal story_disconnected, last_task_key, kiosk_run, slava_stand
+        nonlocal story_disconnected, last_task_key, kiosk_run, slava_stand, arrival_interaction
         with lock:
             kiosk_run = slava_stand = None
+            interaction_reply.reset()
+            arrival_interaction = None
             if story_mode:
                 menus.enter(None)
                 story_disconnected = True
@@ -952,7 +1019,7 @@ def worker(profile, mode, tutorial=False, stats=False, levelup=False, cbt2=False
         return enabled and not approach.allow_fallback
 
     def execute_control(api, auth_state):
-        nonlocal control_result, players_view
+        nonlocal control_result, players_view, arrival_interaction
         if not control_request.exists():
             return
         try:
@@ -980,19 +1047,42 @@ def worker(profile, mode, tutorial=False, stats=False, levelup=False, cbt2=False
                         raise ValueError("Автотекст недоступен: нужен подтверждённый вход и обычный текст")
                 api.sendchat(value)
                 result = "Автотекст передан движку" if action == "scheduled_chat" else "Сообщение передано движку"
-            elif action == "walk":
-                if not isinstance(value, list) or len(value) != 3 or not all(type(v) in (float, int) and math.isfinite(v) for v in value):
+            elif action in ("walk", "walk_interact"):
+                destination = world_point(value)
+                if destination is None:
                     raise ValueError("Некорректные координаты")
                 with lock:
                     blocked = frozen
+                    arrival_interaction = None
                 if blocked is True:
                     raise ValueError("Сервер заблокировал управление")
                 if api.getbotsyncstate() != "onfoot":
                     raise ValueError("Персонаж не пешком")
-                movement_id = api.MoveToCoord(*value, mode="walk", stop_on_dialog=True)
-                result = f"Движение запущено: ID {movement_id}"
+                position = world_point(api.getbotposition())
+                if action == "walk_interact" and position is not None and math.dist(position, destination) <= 0.5:
+                    manual_interaction(api)
+                    result = "Персонаж уже у точки, кнопка передана движку"
+                else:
+                    options = {"randomization": 0} if action == "walk_interact" else {}
+                    movement_id = api.MoveToCoord(*destination, mode="walk", stop_on_dialog=True, **options)
+                    result = f"Движение запущено: ID {movement_id}"
+                    if action == "walk_interact":
+                        if type(movement_id) is not int or movement_id <= 0:
+                            raise ValueError("Движок не принял маршрут")
+                        with lock:
+                            arrival_interaction = {"movement": movement_id, "destination": destination, "ready": False}
+                        result = "Движение запущено, после прибытия бот нажмёт взаимодействие"
             elif action == "halt":
+                with lock:
+                    arrival_interaction = None
                 result = "Движение остановлено" if api.StopMoveToCoord() else "Нет активного движения"
+            elif action in ("interact", "interact_pickup"):
+                with lock:
+                    arrival_interaction = None
+                if action == "interact_pickup" and type(value) is not int:
+                    raise ValueError("Нужен ID игровой точки")
+                manual_interaction(api, value if action == "interact_pickup" else None)
+                result = "Кнопка взаимодействия передана движку"
             elif action == "players":
                 names = api.getallplayers()
                 nearby = api.getplayers()
@@ -1050,6 +1140,26 @@ def worker(profile, mode, tutorial=False, stats=False, levelup=False, cbt2=False
                 result = "Ответ диалогу передан движку" if sent else "Ответ не отправлен"
             else:
                 raise ValueError("Неизвестное действие")
+        except Exception as exc:
+            result = "Действие не выполнено: " + (str(exc) if isinstance(exc, ValueError) else type(exc).__name__)
+        with lock:
+            control_result = clean(result)
+            note(control_result)
+
+    def press_on_arrival(api, auth_state):
+        nonlocal arrival_interaction, control_result
+        with lock:
+            arrival = arrival_interaction
+            if arrival is None or not arrival["ready"]:
+                return
+            arrival_interaction = None
+        try:
+            position = world_point(api.getbotposition())
+            if (auth_state not in ("authenticated", "submitted") or position is None
+                    or api.getbotsyncstate() != "onfoot" or math.dist(position, arrival["destination"]) > 1):
+                raise ValueError("Персонаж уже отошёл от указанной точки")
+            manual_interaction(api)
+            result = "Персонаж прибыл, кнопка передана движку"
         except Exception as exc:
             result = "Действие не выполнено: " + (str(exc) if isinstance(exc, ValueError) else type(exc).__name__)
         with lock:
@@ -1132,7 +1242,8 @@ def worker(profile, mode, tutorial=False, stats=False, levelup=False, cbt2=False
             if kiosk_run is not None and story_actions.stage != "kiosk":
                 action_status = kiosk_run.status
             kiosk_summary = kiosk_run.describe() if kiosk_run is not None else None
-            progress = (approach_status, action_status, tutorial_task, kiosk_summary)
+            last_interaction = interaction_reply.snapshot()
+            progress = (approach_status, action_status, tutorial_task, kiosk_summary, last_interaction)
         summary = (state, in_world)
         changed = summary != last_state
         if changed:
@@ -1153,6 +1264,7 @@ def worker(profile, mode, tutorial=False, stats=False, levelup=False, cbt2=False
                        "story_action_status": action_status,
                        "story_kiosk": kiosk_summary,
                        "kiosk_target": kiosk_run.target_status if kiosk_run is not None else None,
+                       "last_interaction": last_interaction,
                        "kiosk_menu_events": ([kiosk_run.menu_packets, kiosk_run.menu_events]
                                              if kiosk_run is not None else None),
                        "story_gps": story_gps_feed.snapshot() if story_mode else None,
@@ -1226,7 +1338,7 @@ def worker(profile, mode, tutorial=False, stats=False, levelup=False, cbt2=False
                 return 1
         if tutorial:
             transport_diagnostics.attach(bot.session.protocol, {
-                PacketBuilder.rpc_build("picked_up_interact", 18): "interaction",
+                PacketBuilder.rpc_build("picked_up_interact", CONTEXT_INTERACTION): "interaction",
                 build_json_packet(InterfaceID.CINEMATIC, {"t": 1}): "cinematic_stop",
                 build_json_packet(KIOSK_GUIDE_INTERFACE, {"c": 1}): "kiosk_guide_87",
                 build_json_packet(KIOSK_GUIDE_INTERFACE, {"c": 1, "id": FOOD_GUIDE_ID}): "kiosk_guide_87",
@@ -1387,7 +1499,7 @@ def worker(profile, mode, tutorial=False, stats=False, levelup=False, cbt2=False
                         try:
                             transport_diagnostics.mark("interaction", "requested_at")
                             transport_diagnostics.mark("interaction", "connected_at_request", bot.session.connected)
-                            bot.api.pickup_interact(18)
+                            send_interaction(bot.api, CONTEXT_INTERACTION, "Дядя Слава")
                             transport_diagnostics.mark("interaction", "api_returned_at")
                             with lock:
                                 tutorial_trace.append("Дядя Слава: взаимодействие передано движку; ждём NPC")
@@ -1532,6 +1644,7 @@ def worker(profile, mode, tutorial=False, stats=False, levelup=False, cbt2=False
                     except Exception as exc:
                         story_actions.status = "Ошибка действия: " + type(exc).__name__
                 execute_control(bot.api, auth_state)
+                press_on_arrival(bot.api, auth_state)
                 if walker is not None and auth_state in ("authenticated", "submitted"):
                     with lock:
                         in_world = server_position is not None or spawn_queued
@@ -1552,6 +1665,7 @@ def worker(profile, mode, tutorial=False, stats=False, levelup=False, cbt2=False
                 if mm["enabled"] and walker is not None:
                     save_and_refresh_stats(bot.api)
                 if mm["enabled"] and kiosk_run is None and mm["stage"] not in ("done", "failed") \
+                        and arrival_interaction is None and not interaction_reply.active() \
                         and auth_state in ("authenticated", "submitted") \
                         and (walker is None or walker.next_walk is not None):
                     now = time.monotonic()

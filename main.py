@@ -20,6 +20,7 @@ import rakbot
 import registry
 from resources import MIB, memory_budget, launch_headroom
 from proxy_check import local_test, configured_test
+from game_interaction import format_interaction_reply
 from story_log import story_infos, format_story_log
 
 
@@ -1558,6 +1559,8 @@ async def stop_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
 
 def control_keyboard(prefix):
     return keyboard([
+        [("🤚 Взаимодействовать", f"b:{prefix}:interact"), ("🪟 Окна игры", f"b:{prefix}:gameui")],
+        [("📍 Подойти и нажать", f"b:{prefix}:walk_interact")],
         [("📝 Текст", f"b:{prefix}:text"), ("🔘 Кнопки", f"b:{prefix}:buttons")],
         [("💬 Чат / команды", f"b:{prefix}:chat"), ("🚶 Ходьба", f"b:{prefix}:walk")],
         [("🛑 Стоп движения", f"b:{prefix}:halt"), ("📍 Координаты", f"b:{prefix}:coords")],
@@ -1588,7 +1591,12 @@ async def queue_control(update, context, entry, number, action, value=None, dial
     except OSError:
         await show_screen(update, "Не удалось записать запрос движку.", reply_markup=markup)
         return
-    body = "Действие поставлено в очередь. Результат — в логах или разделе управления."
+    if action == "walk_interact":
+        body = "Маршрут поставлен в очередь. После прибытия бот нажмёт кнопку. Ответ появится в «Окнах игры»."
+    elif action in ("interact", "interact_pickup"):
+        body = "Нажатие поставлено в очередь. Ответ игры появится в разделе «Окна игры»."
+    else:
+        body = "Действие поставлено в очередь. Результат — в логах или разделе управления."
     if snapshot is not None:
         body += "\n\nПоследние полученные данные:\n" + str(snapshot)[:1800]
     await show_screen(update, body, reply_markup=markup)
@@ -1604,7 +1612,7 @@ async def receive_control(update, context, value):
         return
     dialog = data.get("control_dialog")
     try:
-        if action == "walk":
+        if action in ("walk", "walk_interact"):
             parts = value.replace(",", " ").split()
             if len(parts) != 3:
                 raise ValueError()
@@ -1624,10 +1632,12 @@ async def receive_control(update, context, value):
             else:
                 raise ValueError()
         elif action == "buttons":
-            match = re.fullmatch(r"(npc|textdraw)\s+([0-9]{1,9})", value, re.IGNORECASE)
+            match = re.fullmatch(r"(npc|textdraw|pickup)\s+([0-9]{1,9})", value, re.IGNORECASE)
             if not match:
                 raise ValueError()
             action, value = match[1].lower(), int(match[2])
+            if action == "pickup":
+                action = "interact_pickup"
         else:
             raise ValueError()
     except ValueError:
@@ -1653,7 +1663,13 @@ async def show_control(update, context, number, action):
     if action == "control":
         await show_screen(update, title + "\nВыберите действие:" + (f"\nПоследний результат: {result}" if result else ""), reply_markup=markup)
         return
-    if action in ("halt", "players", "inventory"):
+    if action == "gameui":
+        body = format_interaction_reply(details.get("last_interaction"))
+        if isinstance(result, str) and result.startswith("Действие не выполнено"):
+            body += "\n\n" + result
+        await show_long_screen(update, title + " · Окна игры", body, markup)
+        return
+    if action in ("halt", "players", "inventory", "interact"):
         snapshot = details.get("inventory" if action == "inventory" else "players_view") if action != "halt" else None
         await queue_control(update, context, entry, number, action, snapshot=snapshot)
         return
@@ -1678,7 +1694,7 @@ async def show_control(update, context, number, action):
         body = "\n".join(f"{key}: {value if value is not None else 'нет данных'}" for key, value in values.items())
         await show_long_screen(update, title, body, markup)
         return
-    if action in ("chat", "walk", "dialog", "buttons"):
+    if action in ("chat", "walk", "walk_interact", "dialog", "buttons"):
         if entry["process"].poll() is not None:
             await show_screen(update, "Процесс не работает.", reply_markup=markup)
             return
@@ -1692,11 +1708,15 @@ async def show_control(update, context, number, action):
                       "Введите номер строки с 1 (для простого диалога — 1), или «закрыть».")
         elif action == "chat":
             prompt = "Введите сообщение. Для игровой команды поставьте > перед ней, например > /help. Команды Telegram без > не передаются в игру."
-        elif action == "walk":
+        elif action in ("walk", "walk_interact"):
             prompt = "Введите X Y Z через пробел, например 2742.06 -2445.18 21.81."
+            if action == "walk_interact":
+                prompt += " После прибытия бот нажмёт взаимодействие."
         else:
             offered = details.get("screen_buttons") or []
-            prompt = "\n".join(map(str, offered))[:2200] + "\nДля выбора введите NPC ID или TextDraw ID (например NPC 12). Поддерживаются только эти два типа."
+            prompt = ("\n".join(map(str, offered))[:2100]
+                      + "\nВведи NPC ID, TextDraw ID или Pickup ID. "
+                      "ID ближайших точек видны в «Окна игры» после нажатия взаимодействия.")
         context.user_data.clear()
         context.user_data.update(step="control_input", control_number=number,
                                  control_batch=context.bot_data["batch"], control_action=action,
@@ -1839,7 +1859,8 @@ async def button_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
             return
         context.args = [parts[2]]
         handler = {"status": status_command, "logs": logs_command, "stop": stop_command}.get(parts[3])
-        if parts[3] in ("control", "text", "buttons", "interfaces", "chat", "walk", "halt", "coords", "character", "players", "inventory", "dialog") and len(parts) == 4:
+        if parts[3] in ("control", "text", "buttons", "interfaces", "chat", "walk", "walk_interact", "halt",
+                        "coords", "character", "players", "inventory", "dialog", "interact", "gameui") and len(parts) == 4:
             await show_control(update, context, parts[2], parts[3])
         elif parts[3] == "storylog" and len(parts) == 4:
             entry = selected_bot(context, context.args)

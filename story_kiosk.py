@@ -4,6 +4,7 @@ import math
 import re
 import time
 
+from game_interaction import CONTEXT_INTERACTION
 from story_gps import point
 from tutorial import KIOSK_TASK, kiosk_marker, normalize, slava_positions
 
@@ -18,8 +19,6 @@ KIOSK_GUIDE_INTERFACE = 87
 FOOD_GUIDE_ID = 23
 GUIDE_MENU_WAIT = 3.0
 GUIDE_ID = re.compile(r"[A-Za-z0-9_.-]{1,48}")
-# The interaction example in the pinned PyRakBR API is also used for Slava.
-CONTEXT_INTERACTION = 18
 
 # Player positions in 1000163617.mp4, 00:10–00:15. Only this spawn has a recorded kiosk.
 START = (2748.46, -2442.06, 21.81)
@@ -185,9 +184,9 @@ def kiosk_target(pos, icons, labels, pickups, checkpoint, previous=None, recorde
 
 class KioskRun:
     """One per quest, never shared between bots. Only the worker loop calls the game API."""
-    def __init__(self, previous=None, watch_request=None):
+    def __init__(self, previous=None, send_request=None):
         self.previous = point(previous)
-        self.watch_request = watch_request
+        self.send_request = send_request
         self.open = self.closed = self.plain = False
         self.opened_at = self.next_try = 0.0
         self.rows = None
@@ -472,9 +471,9 @@ class KioskRun:
                 self.retry_after_guide = False
                 self.last_button = pickup_id
             self.last_request = f"{label} ID {pickup_id}, XYZ {tuple(round(v, 2) for v in pos)}"
-            if self.watch_request:
-                self.watch_request(action, pickup_id)
-            if action == "interact":
+            if self.send_request:
+                self.send_request(api, action, pickup_id)
+            elif action == "interact":
                 api.pickup_interact(pickup_id)
             else:
                 api.SendPickup(pickup_id)
