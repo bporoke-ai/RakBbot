@@ -48,6 +48,22 @@ def format_story_log(number, info, details, alive, compact=False):
                 lines.append(clean(details["story_kiosk"], 190))
             if details.get("kiosk_target"):
                 lines.append("Цель у киоска · " + clean(details["kiosk_target"], 120))
+            counts = details.get("kiosk_menu_events")
+            if isinstance(counts, list) and len(counts) == 2:
+                lines.append(f"Пакетов меню от игры · {counts[0]}, передано обработчику · {counts[1]}")
+            transport = (details.get("tutorial_transport") or {}).get("packets") or {}
+            for name, request in transport.items():
+                if not name.startswith("kiosk_"):
+                    continue
+                _, method, pickup_id = name.split("_", 2)
+                action = "Вход в точку" if method == "pickup" else "Взаимодействие"
+                if request.get("ack_at"):
+                    result = "доставка подтверждена"
+                elif request.get("transport_at"):
+                    result = "отправлено, жду подтверждения доставки"
+                else:
+                    result = "передано движку, отправка не зафиксирована"
+                lines.append(f"• {action} ID {pickup_id} · {result}")
             scan = details.get("pickup_scan") or {}
             if scan.get("state") == "ok":
                 lines.append(f"Игровых точек в 25 м · {scan['within_25m']}")

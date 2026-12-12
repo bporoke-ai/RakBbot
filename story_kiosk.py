@@ -1,4 +1,5 @@
 """Quest-local food menu and footpath. IDs always come from the current UI or configuration."""
+import json
 import math
 import re
 import time
@@ -20,6 +21,7 @@ PATH = ((2748.44, -2439.89, 21.81), (2747.09, -2431.48, 21.81),
 COUNTER_ROTATION = 58.58
 FOODS = ("сосиска в тесте", "хот-дог", "чебурек", "пирожок")
 TITLES = {"меню ларька", "уличный киоск", "киоск", "ларек", "ларёк"}
+HINT_BUTTONS = {"понятно", "хорошо", "далее", "закрыть", "ок"}
 RUBLES = r"(?:₽|р\.?|руб(?:\.|лей|ля)?)"
 PRICE = re.compile(r"(\d{1,8})\s*" + RUBLES + r"?")
 ROW = re.compile(r"(?:\d+[.)]\s*)?(" + "|".join(FOODS) + r")\s+(?:[-–—]\s*)?(\d{1,8})\s*" + RUBLES + r"?")
@@ -87,6 +89,25 @@ def menu_rows(data):
                 return []
             return [dict(row, currency=row.get("currency", cur)) for row in rows if isinstance(row, dict)]
     return None
+
+
+def decode_food_rows(payload):
+    """Read list-only SHOP_FOOD messages that PyRakBR's dict parser drops."""
+    if not 6 <= len(payload) <= 16_390:
+        return None
+    size = int.from_bytes(payload[2:6], "little")
+    if size != len(payload) - 6:
+        return None
+    body = payload[6:].lstrip()
+    if not body.startswith(b"["):
+        return None
+    try:
+        rows = json.loads(body.decode("utf-8"))
+    except (UnicodeError, ValueError, RecursionError):
+        return None
+    if not isinstance(rows, list) or not rows or not all(isinstance(row, dict) for row in rows):
+        return None
+    return rows
 
 
 def near(pos, target):
@@ -157,14 +178,19 @@ def kiosk_target(pos, icons, labels, pickups, checkpoint, previous=None, recorde
 
 class KioskRun:
     """One per quest, never shared between bots. Only the worker loop calls the game API."""
-    def __init__(self, previous=None):
+    def __init__(self, previous=None, watch_request=None):
         self.previous = point(previous)
+        self.watch_request = watch_request
         self.open = self.closed = self.plain = False
         self.opened_at = self.next_try = 0.0
         self.rows = None
         self.path_index = self.retries = 0
         self.requests = set()
         self.last_request = None
+        self.last_pickup = None
+        self.menu_packets = 0
+        self.menu_events = 0
+        self.food_hint = None
         self.target_status = None
         self.move_id = self.destination = None
         self.standing_at = None
@@ -193,6 +219,7 @@ class KioskRun:
         return summary
 
     def receive(self, data):
+        self.menu_events += 1
         if data.get("c") == 1 and data.get("o") != 1:
             if not self.open:
                 # The server may clear the GUI while streaming in the area.
@@ -221,6 +248,21 @@ class KioskRun:
             self.open, self.plain = True, False
             if rows is not None or any(k in data for k in ("currency", "premium", "donate")):
                 self.rows = rows or []
+
+    def receive_notification(self, data):
+        if data.get("c") == 1 and data.get("o") != 1:
+            self.food_hint = None
+            return
+        if data.get("o") != 1:
+            return
+        text = normalize(data.get("i"))
+        args = (data.get("t"), data.get("s"), data.get("b"))
+        if ("еда и голод" in text and "инвентар" in text
+                and normalize(data.get("k")).rstrip(".!") in HINT_BUTTONS
+                and all(type(value) is int and value >= 0 for value in args)):
+            self.food_hint = args
+        else:
+            self.food_hint = None
 
     def stop(self, api):
         if self.move_id is not None:
@@ -267,6 +309,12 @@ class KioskRun:
             self.recorded, self.path_index = True, len(PATH)
         target, pickup, source = kiosk_target(pos, icons, labels, api.getallpickups(),
                                               checkpoint, self.previous, self.recorded)
+        if now < self.next_try:
+            return self.status
+        if pickup is None and self.last_pickup is not None:
+            self.stop(api)
+            self.standing_at = None
+            return f"Киоск · после запроса точка {self.last_pickup} больше не видна, меню не получено"
         arrival = COUNTER_ARRIVAL
         if self.recorded and (target is None or math.dist(target, PATH[-1]) <= 2):
             while self.path_index < len(PATH):
@@ -279,7 +327,8 @@ class KioskRun:
                 target = PATH[self.path_index]
                 arrival = threshold
                 source = f"точка {self.path_index+1}/{len(PATH)}"
-            elif pickup is None or (math.dist(target[:2], PATH[-1][:2]) <= 0.6
+            elif pickup is None or (("interact", pickup) not in self.requests
+                                    and math.dist(target[:2], PATH[-1][:2]) <= 0.6
                                     and abs(target[2] - PATH[-1][2]) <= 1.5):
                 target = PATH[-1]
                 source = "точка у прилавка"
@@ -308,8 +357,6 @@ class KioskRun:
                     rotate(COUNTER_ROTATION)
         if now - self.standing_since < INTERACTION_DELAY:
             return "Киоск · в точке у прилавка, жду синхронизации"
-        if now < self.next_try:
-            return self.status
         if self.open or self.closed:
             return self.status
         if len(self.requests) >= MAX_REQUESTS:
@@ -324,9 +371,13 @@ class KioskRun:
             if request in self.requests:
                 continue
             self.requests.add(request)
+            if pickup is not None:
+                self.last_pickup = pickup
             self.next_try = now + MENU_TIMEOUT
             label = "взаимодействие" if action == "interact" else "вход в точку"
             self.last_request = f"{label} ID {pickup_id}, XYZ {tuple(round(v, 2) for v in pos)}"
+            if self.watch_request:
+                self.watch_request(action, pickup_id)
             if action == "interact":
                 api.pickup_interact(pickup_id)
             else:

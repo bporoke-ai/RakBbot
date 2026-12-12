@@ -1,4 +1,6 @@
 """Offline video and live-event regression cases, no game connection required."""
+import json
+import struct
 import unittest
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -6,10 +8,11 @@ from unittest.mock import Mock, patch
 
 from story_actions import StoryActions, active_dialog, dialog_choice, named_inventory_item
 from story_interfaces import StoryMenus
-from story_kiosk import COUNTER_ROTATION, KioskRun, PATH, START, kiosk_target
+from story_kiosk import COUNTER_ROTATION, KioskRun, PATH, START, decode_food_rows, kiosk_target
 from tutorial import slava_map_target, slava_interaction_ready
 from story_log import format_story_log
 from story_guard import MILESTONES, StoryGuard
+from transport_diagnostics import TutorialTransportDiagnostics
 
 
 class Interfaces:
@@ -140,6 +143,50 @@ class KioskTests(unittest.TestCase):
         self.api.SendPickup.assert_called_once_with(409)
         self.assertIn("XYZ", self.run_state.describe())
 
+    def test_enter_pickup_at_its_coordinates_after_click_from_counter(self):
+        x, y, z = PATH[-1]
+        pickup_position = (x + .4, y, z + .6)
+        self.api.getbotposition.return_value = PATH[-1]
+        self.api.getallpickups.return_value = {2049: dict(
+            x=pickup_position[0], y=pickup_position[1], z=pickup_position[2],
+            model_id=19132, spawn_type=23)}
+        for now in (1, 2, 5):
+            self.run_state.approach(self.api, {}, [], None, True, now)
+        self.api.pickup_interact.assert_called_once_with(2049)
+        self.api.MoveToCoord.assert_not_called()
+        self.api.SendPickup.assert_not_called()
+        self.run_state.approach(self.api, {}, [], None, True, 6)
+        self.api.MoveToCoord.assert_called_once()
+        self.assertEqual(self.api.MoveToCoord.call_args.args, pickup_position)
+        self.api.getbotposition.return_value = pickup_position
+        for now in (7, 8):
+            self.run_state.approach(self.api, {}, [], None, True, now)
+        self.api.SendPickup.assert_called_once_with(2049)
+
+    def test_disappearing_pickup_is_not_replaced_by_legacy_id(self):
+        pos = (10, 5, 0)
+        self.api.getbotposition.return_value = pos
+        checkpoint = (*pos, 2)
+        self.api.getallpickups.return_value = {2049: dict(x=10, y=5, z=0, model_id=19132, spawn_type=23)}
+        for now in (1, 2, 6):
+            self.run_state.approach(self.api, {}, [], checkpoint, True, now)
+        self.api.getallpickups.return_value = {}
+        self.assertIn("2049 больше не видна",
+                      self.run_state.approach(self.api, {}, [], checkpoint, True, 10))
+        self.api.pickup_interact.assert_called_once_with(2049)
+        self.api.SendPickup.assert_called_once_with(2049)
+
+    def test_food_hint_as_notification_before_menu(self):
+        self.run_state.receive_notification(dict(o=1, i="Еда и голод. Следи за голодом через инвентарь",
+                                                 t=3, s=141, k="Понятно", b=2))
+        self.tick()
+        self.tick()
+        self.api.send_notification_response.assert_called_once_with(
+            notification_type=3, notification_s=141, button=2)
+        self.run_state.receive({"o": 1, "items": FOOD})
+        self.tick()
+        self.api.setbotfood.assert_called_once_with(42)
+
     def test_late_live_pickup_after_unanswered_button(self):
         pos = (10, 5, 0)
         self.api.getbotposition.return_value = pos
@@ -170,6 +217,15 @@ class KioskTests(unittest.TestCase):
             self.actions.tick_kiosk(self.api, self.run_state, {}, [], None, False)
             self.run_state.receive({"o": 1, "items": FOOD})
             self.tick()
+        self.api.setbotfood.assert_called_once_with(42)
+
+    def test_list_only_food_interface_with_grounded_item_ids(self):
+        body = json.dumps(FOOD, ensure_ascii=False).encode("utf-8")
+        payload = struct.pack("<HI", 3, len(body)) + body
+        self.assertIsNone(decode_food_rows(payload[:-1]))
+        self.assertEqual(decode_food_rows(payload), FOOD)
+        self.run_state.receive({"items": decode_food_rows(payload)})
+        self.tick()
         self.api.setbotfood.assert_called_once_with(42)
 
     def test_open_only_uses_explicit_client_setting_after_delay(self):
@@ -266,6 +322,21 @@ class KioskTests(unittest.TestCase):
         self.assertIn("2/28", out)
         self.assertIn("пределах лимита", out)
         self.assertNotIn("интерфейса: kiosk", out)
+
+    def test_delivery_is_separate_from_menu(self):
+        diagnostics = TutorialTransportDiagnostics()
+        protocol = Mock()
+        protocol.pending_acks = {5}
+        diagnostics.attach(protocol, {})
+        diagnostics.watch(b"pickup", "kiosk_pickup_2049")
+        protocol.on_send_packet(b"datagram", {"entries": [
+            {"original_payload": b"pickup", "message_number": 5, "reliability": 2}]})
+        protocol._remove_pending(5)
+        details = {"story_progress": {"stage_id": "kiosk", "stage": 2, "total": 28},
+                   "kiosk_menu_events": [0, 0], "tutorial_transport": diagnostics.snapshot()}
+        text = format_story_log(1, {"online": True}, details, True)
+        self.assertIn("Вход в точку ID 2049 · доставка подтверждена", text)
+        self.assertIn("Пакетов меню от игры · 0", text)
 
 
 class OtherMenus(unittest.TestCase):

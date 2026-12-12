@@ -19,7 +19,7 @@ from levelup import LevelUpWalker
 from story_guard import StoryGuard, skip_label
 from story_actions import StoryActions, foreman_answer, ITEM_TASKS, BUY_TASKS
 from story_interfaces import StoryMenus
-from story_kiosk import KioskRun, START as KIOSK_START
+from story_kiosk import KioskRun, START as KIOSK_START, decode_food_rows
 from story_gps import GPSFeed, DRIVE_TASKS
 from story_mine_adapter import MineAdapter
 from slava_routes import APPROACH_TASK, SpawnApproach
@@ -522,6 +522,11 @@ def worker(profile, mode, tutorial=False, stats=False, levelup=False, cbt2=False
             if tutorial:
                 tutorial_trace.append("Движение завершено: " + clean(state))
 
+    def trace_kiosk_request(action, pickup_id):
+        rpc = "picked_up_interact" if action == "interact" else "picked_up_pickup"
+        transport_diagnostics.watch(PacketBuilder.rpc_build(rpc, pickup_id),
+                                    f"kiosk_{action}_{pickup_id}")
+
     @emitter.on("onQuestTask", sync=True)
     def on_quest(api, text):
         nonlocal approach_after_scene, tutorial_task, last_task_key, kiosk_run, tutorial_npc, slava_stand
@@ -540,7 +545,7 @@ def worker(profile, mode, tutorial=False, stats=False, levelup=False, cbt2=False
                     if (kiosk_run and kiosk_run.recorded and slava_stand is None
                             and task_key == "вернуться к дяде славе"):
                         slava_stand = KIOSK_START
-                    kiosk_run = KioskRun(slava_stand) if task_key == KIOSK_TASK else None
+                    kiosk_run = KioskRun(slava_stand, trace_kiosk_request) if task_key == KIOSK_TASK else None
                 last_task_key = task_key
                 if task_key != APPROACH_TASK:
                     approach_after_scene = False
@@ -616,6 +621,20 @@ def worker(profile, mode, tutorial=False, stats=False, levelup=False, cbt2=False
         if tutorial and data == {"t": 1}:
             transport_diagnostics.mark("cinematic_stop", "queued_at")
 
+    # PyRakBR calls onReceivePacket before attempting to decode the interface JSON.
+    @emitter.on("onReceivePacket", key=0x1B, sync=True)
+    def on_kiosk_interface_packet(api, packet_id, payload):
+        if len(payload) < 2 or int.from_bytes(payload[:2], "little") != InterfaceID.SHOP_FOOD:
+            return
+        with lock:
+            current = kiosk_run
+            if current is None:
+                return
+            current.menu_packets += 1
+        rows = decode_food_rows(payload)
+        if rows and current is kiosk_run:
+            on_ui(api, InterfaceID.SHOP_FOOD, rows)
+
     @emitter.on("onReceiveJSON", sync=True)
     def on_ui(api, interface_id, data):
         nonlocal tutorial_task, tutorial_npc
@@ -640,6 +659,8 @@ def worker(profile, mode, tutorial=False, stats=False, levelup=False, cbt2=False
         with lock:
             if story_mode:
                 menus.receive(interface_id, data, InterfaceID)
+            if kiosk_run is not None and interface_id == InterfaceID.NOTIFICATION:
+                kiosk_run.receive_notification(data)
             if kiosk_run is not None and interface_id == InterfaceID.SHOP_FOOD:
                 kiosk_run.receive(data)
                 if kiosk_run.open:
@@ -1120,6 +1141,8 @@ def worker(profile, mode, tutorial=False, stats=False, levelup=False, cbt2=False
                        "story_action_status": action_status,
                        "story_kiosk": kiosk_summary,
                        "kiosk_target": kiosk_run.target_status if kiosk_run is not None else None,
+                       "kiosk_menu_events": ([kiosk_run.menu_packets, kiosk_run.menu_events]
+                                             if kiosk_run is not None else None),
                        "story_gps": story_gps_feed.snapshot() if story_mode else None,
                        "tutorial_trace": list(tutorial_trace) if tutorial else [],
                        "tutorial_transport": transport_diagnostics.snapshot() if tutorial else None,

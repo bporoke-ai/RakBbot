@@ -9,7 +9,7 @@ from pathlib import Path
 from story_guard import skip_label, task_key
 from story_gps import LiveGPSDriver
 from story_mine import MineController
-from story_kiosk import PRICE, food_choice, food_dialog_row
+from story_kiosk import HINT_BUTTONS, PRICE, food_choice, food_dialog_row
 from story_interfaces import MenuControls
 
 BUY_TASKS = {"medkit_buy": ("аптечка",),
@@ -120,7 +120,7 @@ def dialog_choice(stage, dialog, food_max_cost=580):
     style = dialog.get("dialog_style")
     if stage == "kiosk":
         if (title == "еда и голод" and style == 0
-                and first in ("понятно", "хорошо", "далее", "закрыть", "ок") and not second
+                and first in HINT_BUTTONS and not second
                 and "инвентар" in clean(body) and "голод" in clean(body)):
             return {"r": 1, "i": ""}
         row = food_dialog_row(title, body, style, first, food_max_cost)
@@ -372,7 +372,8 @@ class StoryActions:
         generation = run.generation
         now = time.monotonic()
         dialog = api.GetDialog()
-        if blocked or self.pending_dialog(dialog) or run.open or run.closed or "food_buy" in self.sent:
+        hint = run.food_hint
+        if blocked or self.pending_dialog(dialog) or run.open or run.closed or hint or "food_buy" in self.sent:
             run.stop(api)
         if generation != run.generation or (current and not current()):
             return None
@@ -383,6 +384,11 @@ class StoryActions:
             self.status = "Киоск · жду завершения диалога NPC"
         elif self.pending_dialog(dialog):
             self.tick_dialog(api, "kiosk", dialog)
+        elif hint and hint == run.food_hint and "food_hint" not in self.sent:
+            hint_type, hint_id, button = hint
+            self._once("food_hint", lambda: api.send_notification_response(
+                notification_type=hint_type, notification_s=hint_id, button=button),
+                "Киоск · подсказка «Еда и голод»")
         elif run.open:
             if run.rows is not None:
                 self.tick_food(api, "kiosk", run.rows)
