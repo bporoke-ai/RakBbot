@@ -373,6 +373,8 @@ def worker(profile, mode, tutorial=False, stats=False, levelup=False, cbt2=False
     def on_game_text(api, style, duration, text):
         with lock:
             recent_text.append("GameText: " + clean(text))
+            if kiosk_run is not None:
+                kiosk_run.receive_food_notice(text)
 
     @emitter.on("onShowDialog", sync=True)
     def on_dialog(api, dialog_id, style, title, info, button1, button2):

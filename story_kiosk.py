@@ -17,6 +17,8 @@ PICKUP_ALIGNMENT = 0.8
 KIOSK_GUIDE_INTERFACE = 87
 GUIDE_MENU_WAIT = 3.0
 GUIDE_ID = re.compile(r"[A-Za-z0-9_.-]{1,48}")
+# The interaction example in the pinned PyRakBR API is also used for Slava.
+CONTEXT_INTERACTION = 18
 
 # Player positions in 1000163617.mp4, 00:10–00:15. Only this spawn has a recorded kiosk.
 START = (2748.46, -2442.06, 21.81)
@@ -192,8 +194,10 @@ class KioskRun:
         self.requests = set()
         self.last_request = None
         self.last_pickup = None
+        self.last_button = None
         self.menu_packets = 0
         self.menu_events = 0
+        self.food_notice_at = None
         self.food_hint = None
         self.guide_id = None
         self.guide_open = False
@@ -220,6 +224,8 @@ class KioskRun:
             menu = "нет распознанных строк меню"
         else:
             menu = f"строк в меню {len(self.rows)}"
+        if self.food_notice_at is not None and not self.open and not self.closed:
+            menu += ", игра предложила выбрать еду"
         summary = f"Попыток открыть киоск {len(self.requests)} · {menu}"
         if self.last_request:
             summary += f" · последнее действие {self.last_request}"
@@ -228,12 +234,13 @@ class KioskRun:
     def receive(self, data):
         self.menu_events += 1
         if data.get("c") == 1 and data.get("o") != 1:
-            if not self.open:
+            if not self.open and self.food_notice_at is None:
                 # The server may clear the GUI while streaming in the area.
                 # A close with no previous open should not stop the approach.
                 return
             self.generation += 1
             self.open, self.closed, self.plain, self.rows = False, True, False, None
+            self.food_notice_at = None
             self.unsafe = False
             return
         self.generation += 1
@@ -262,6 +269,7 @@ class KioskRun:
             return
         if data.get("o") != 1:
             return
+        self.receive_food_notice(data.get("i"))
         text = normalize(data.get("i"))
         args = (data.get("t"), data.get("s"), data.get("b"))
         if ("еда и голод" in text and "инвентар" in text
@@ -270,6 +278,13 @@ class KioskRun:
             self.food_hint = args
         else:
             self.food_hint = None
+
+    def receive_food_notice(self, text):
+        phrase = normalize(text).replace(",", "").rstrip(".!")
+        if (self.requests and not self.closed and self.food_notice_at is None
+                and phrase == "выберите что покушать в местном ларьке"):
+            self.food_notice_at = time.monotonic()
+            self.generation += 1
 
     def receive_guide(self, data):
         if data.get("c") == 1 and data.get("o") != 1 and self.guide_open:
@@ -361,7 +376,9 @@ class KioskRun:
                 target = PATH[self.path_index]
                 arrival = threshold
                 source = f"точка {self.path_index+1}/{len(PATH)}"
-            elif pickup is None or ((self.retry_after_guide or ("interact", pickup) not in self.requests)
+            elif pickup is None or ((self.retry_after_guide
+                                     or ("interact", pickup) not in self.requests
+                                     or ("interact", CONTEXT_INTERACTION) not in self.requests)
                                     and math.dist(target[:2], PATH[-1][:2]) <= 0.6
                                     and abs(target[2] - PATH[-1][2]) <= 1.5):
                 target = PATH[-1]
@@ -396,13 +413,16 @@ class KioskRun:
         if len(self.requests) >= MAX_REQUESTS:
             return "Киоск · меню не получено, см. «ЛОГ» → «Подробно»"
 
-        # Send the button event with the pickup the server just streamed.
-        # If needed, also try the ordinary pickup event at this same point.
-        options = [("interact", pickup), ("pickup", pickup)] if pickup is not None else []
-        interaction_id = pickup if pickup is not None else 18
-        if self.retry_after_guide and ("interact", interaction_id) in self.requests:
-            options.insert(0, ("interact_after_guide", interaction_id))
-        options.append(("interact", 18))
+        # Try both choices of interaction while the pickup still exists.
+        # In a live run an ordinary pickup removed the point before the
+        # contextual button could be tried.
+        options = [("interact", CONTEXT_INTERACTION)]
+        if pickup is not None:
+            options.insert(0, ("interact", pickup))
+            options.append(("pickup", pickup))
+        if (self.retry_after_guide and self.last_button is not None
+                and self.last_button in (pickup, CONTEXT_INTERACTION)):
+            options.insert(0, ("interact_after_guide", self.last_button))
         for action, pickup_id in options:
             request = (action, pickup_id)
             if request in self.requests:
@@ -418,6 +438,7 @@ class KioskRun:
                 label = "взаимодействие" if action == "interact" else "вход в точку"
             if action == "interact":
                 self.retry_after_guide = False
+                self.last_button = pickup_id
             self.last_request = f"{label} ID {pickup_id}, XYZ {tuple(round(v, 2) for v in pos)}"
             if self.watch_request:
                 self.watch_request(action, pickup_id)

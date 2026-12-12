@@ -156,10 +156,15 @@ class KioskTests(unittest.TestCase):
         self.api.MoveToCoord.assert_not_called()
         self.api.SendPickup.assert_not_called()
         self.run_state.approach(self.api, {}, [], None, True, 6)
+        self.assertEqual([call.args for call in self.api.pickup_interact.call_args_list],
+                         [(2049,), (18,)])
+        self.api.MoveToCoord.assert_not_called()
+        self.api.SendPickup.assert_not_called()
+        self.run_state.approach(self.api, {}, [], None, True, 10)
         self.api.MoveToCoord.assert_called_once()
         self.assertEqual(self.api.MoveToCoord.call_args.args, pickup_position)
         self.api.getbotposition.return_value = pickup_position
-        for now in (7, 8):
+        for now in (11, 12):
             self.run_state.approach(self.api, {}, [], None, True, now)
         self.api.SendPickup.assert_called_once_with(2049)
 
@@ -168,12 +173,13 @@ class KioskTests(unittest.TestCase):
         self.api.getbotposition.return_value = pos
         checkpoint = (*pos, 2)
         self.api.getallpickups.return_value = {2049: dict(x=10, y=5, z=0, model_id=19132, spawn_type=23)}
-        for now in (1, 2, 6):
+        for now in (1, 2, 6, 10):
             self.run_state.approach(self.api, {}, [], checkpoint, True, now)
         self.api.getallpickups.return_value = {}
         self.assertIn("2049 больше не видна",
-                      self.run_state.approach(self.api, {}, [], checkpoint, True, 10))
-        self.api.pickup_interact.assert_called_once_with(2049)
+                      self.run_state.approach(self.api, {}, [], checkpoint, True, 14))
+        self.assertEqual([call.args for call in self.api.pickup_interact.call_args_list],
+                         [(2049,), (18,)])
         self.api.SendPickup.assert_called_once_with(2049)
 
     def test_food_hint_as_notification_before_menu(self):
@@ -272,6 +278,40 @@ class KioskTests(unittest.TestCase):
         self.run_state.receive({"items": decode_food_rows(payload)})
         self.tick()
         self.api.setbotfood.assert_called_once_with(42)
+
+    def test_notice_from_video_can_replace_missing_open_signal(self):
+        self.actions.config["food_client_choice"] = 8
+        notice = "Выберите, что покушать в местном ларьке."
+        with patch("time.monotonic", return_value=2):
+            self.run_state.receive_food_notice(notice)
+            self.assertIsNone(self.run_state.food_notice_at)
+            self.run_state.requests.add(("interact", 18))
+            self.run_state.receive_food_notice("Цель изменена")
+            self.assertIsNone(self.run_state.food_notice_at)
+            self.run_state.receive_food_notice(notice)
+            self.tick()
+        self.api.setbotfood.assert_not_called()
+        with patch("time.monotonic", return_value=6):
+            self.tick()
+            self.tick()
+        self.api.setbotfood.assert_called_once_with(8)
+        self.assertEqual(self.run_state.menu_events, 0)
+
+    def test_notice_does_not_override_closed_menu_or_choice_setting(self):
+        self.run_state.requests.add(("interact", 18))
+        self.run_state.receive({"o": 1})
+        self.run_state.receive({"c": 1})
+        self.run_state.receive_food_notice("Выберите что покушать в местном ларьке")
+        self.assertIsNone(self.run_state.food_notice_at)
+        self.tick()
+        self.run_state = KioskRun()
+        self.run_state.requests.add(("interact", 18))
+        self.actions.config["food_client_choice"] = None
+        with patch("time.monotonic", return_value=2):
+            self.run_state.receive_food_notice("Выберите что покушать в местном ларьке")
+        with patch("time.monotonic", return_value=6):
+            self.tick()
+        self.api.setbotfood.assert_not_called()
 
     def test_open_only_uses_explicit_client_setting_after_delay(self):
         self.actions.config["food_client_choice"] = 87

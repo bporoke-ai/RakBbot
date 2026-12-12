@@ -373,9 +373,10 @@ class StoryActions:
         now = time.monotonic()
         dialog = api.GetDialog()
         hint = run.food_hint
+        notice_at = run.food_notice_at
         guide_pending = run.guide_open and "kiosk_guide_close" not in self.sent
         if (blocked or self.pending_dialog(dialog) or run.open or run.closed or hint or guide_pending
-                or "food_buy" in self.sent):
+                or notice_at is not None or "food_buy" in self.sent):
             run.stop(api)
         if generation != run.generation or (current and not current()):
             return None
@@ -394,17 +395,20 @@ class StoryActions:
             self._once("food_hint", lambda: api.send_notification_response(
                 notification_type=hint_type, notification_s=hint_id, button=button),
                 "Киоск · подсказка «Еда и голод»")
-        elif run.open:
+        elif run.open or (not run.closed and notice_at is not None):
             if run.rows is not None:
                 self.tick_food(api, "kiosk", run.rows)
-            elif now - run.opened_at < 3:
-                self.status = "Киоск · меню открыто, жду список блюд"
+            elif now - (run.opened_at if run.open else notice_at) < 3:
+                self.status = ("Киоск · меню открыто, жду список блюд" if run.open else
+                               "Киоск · игра предложила выбрать еду, жду список")
             else:
                 item_id = self.config.get("food_client_choice")
-                # Bare SHOP_FOOD opens a client-side menu with no price data.
-                # 8 in the shipped config is the PyRakBR example, not a row number.
+                # The menu may be client-side. Require its open signal or the
+                # specific in-game prompt to select food after interaction.
                 cap = self.config.get("food_max_cost", 580)
-                if (run.plain and type(item_id) is int and item_id > 0 and type(cap) is int and cap >= 580):
+                ready_for_choice = run.plain or notice_at is not None
+                if (ready_for_choice and not run.unsafe and type(item_id) is int and item_id > 0
+                        and type(cap) is int and cap >= 580):
                     self._once("food_buy", lambda: api.setbotfood(item_id),
                                f"Киоск · ID {item_id} из настроек, цена не передана")
                 else:
