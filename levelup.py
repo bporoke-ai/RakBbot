@@ -21,40 +21,50 @@ KEYS_MODE = "always"      # клавиши во время движения: д�
 
 class LevelUpWalker:
     def __init__(self, interval=WALK_INTERVAL, walk_seconds=WALK_SECONDS, first_delay=FIRST_DELAY,
-                 distance=WALK_DISTANCE, rng=None, clock=time.monotonic, wall=time.time):
+                 distance=WALK_DISTANCE, rng=None, clock=time.monotonic, wall=time.time, *, walks=0):
         self.interval = interval
         self.walk_seconds = walk_seconds
-        self.first_delay = first_delay
+        self.next_walk = None
+        self.walk_delay = first_delay
         self.distance = distance
         self.rng = rng or random.Random()
         self.clock = clock
         self.wall = wall
-        self.walks = 0
+        self.walks = walks
         self.last_walk = None   # время последней прогулки (unix)
         self.reset()
 
     def reset(self):
-        """Вызывать при (пере)подключении: таймеры привязаны к сессии."""
-        self.next_walk = None
+        """Сбросить движение и спавн, сохранив оставшееся игровое время."""
+        self.pause()
+        self.retry_at = 0.0
         self.walk_until = None
         self.move_id = None
         self.origin = None
         self.spawn = None
         self.spawn_at = None
 
+    def pause(self):
+        deadline = self.next_walk
+        if deadline is not None:
+            self.walk_delay = max(0.0, deadline - self.clock())
+            self.next_walk = None
+
     @property
     def walking(self):
         return self.walk_until is not None
 
     def seconds_to_next(self):
-        if self.next_walk is None:
+        deadline = self.next_walk
+        if deadline is None:
             return None
-        return max(0.0, self.next_walk - self.clock())
+        return max(0.0, max(deadline, self.retry_at) - self.clock())
 
     def snapshot(self):
         left = self.seconds_to_next()
+        delay = self.walk_delay if self.next_walk is None else max(0.0, self.next_walk - self.clock())
         return {"walks": self.walks, "last_walk": self.last_walk, "walking": self.walking,
-                "next_walk_in": None if left is None else round(left)}
+                "next_walk_in": math.ceil(delay if left is None else left), "walk_delay": delay}
 
     def tick(self, api, in_world, ready, spawn_options=None, allow_walk=True, *, spawn=None):
         """Один шаг. Возвращает список заметок для журнала бота."""
@@ -62,13 +72,17 @@ class LevelUpWalker:
         now = self.clock()
 
         spawn_changed = spawn != self.spawn
+        if not in_world or not allow_walk:
+            self.pause()
         if self.walking:
-            if spawn_changed or not in_world or not allow_walk or now >= self.walk_until:
+            finished = in_world and allow_walk and not spawn_changed and now >= self.walk_until
+            if finished or not in_world or not allow_walk or spawn_changed:
                 self.walk_until = None
                 movement_id, self.move_id = self.move_id, None
                 try:
                     if api.StopMoveToCoord(movement_id=movement_id):
-                        notes.append("Level UP: прогулка 2 сек. завершена")
+                        status = "завершена" if finished else "прервана"
+                        notes.append(f"Прогулка {self.walks} · {status}")
                 except Exception as exc:
                     notes.append("Level UP: ошибка остановки движения (" + type(exc).__name__ + ")")
             if not spawn_changed:
@@ -89,22 +103,17 @@ class LevelUpWalker:
             return notes
 
         if not allow_walk or not in_world:
-            self.next_walk = None
             return notes
 
         if self.next_walk is None:
-            if not ready:
-                return notes
+            self.next_walk = now + self.walk_delay
+            notes.append(f"Level UP: прогулка {self.walks + 1} через {math.ceil(self.walk_delay)} сек.")
+        if self.origin is None and ready:
             self.origin = point(api.getbotposition())
-            if self.origin is None:
-                return notes
-            self.next_walk = now + self.first_delay
-            notes.append(f"Level UP: в игре, первая прогулка через {int(self.first_delay)} сек.")
+        if now < max(self.next_walk, self.retry_at):
             return notes
-        if now < self.next_walk:
-            return notes
-        if not ready:
-            self.next_walk = now + RETRY_DELAY
+        if not ready or self.origin is None:
+            self.retry_at = now + RETRY_DELAY
             notes.append("Level UP: персонаж не готов к движению, повтор через 30 сек.")
             return notes
 
@@ -113,8 +122,8 @@ class LevelUpWalker:
             if position is None:
                 raise ValueError("missing position")
             if math.dist(position, self.origin) > self.distance:
-                self.next_walk = now + RETRY_DELAY
-                return ["Level UP: персонаж отошёл от спавна, прогулка отложена"]
+                self.retry_at = now + RETRY_DELAY
+                return notes + ["Level UP: персонаж отошёл от спавна, прогулка отложена"]
             x, y, z = position
             origin_x, origin_y, _ = self.origin
             dx, dy = origin_x - x, origin_y - y
@@ -130,14 +139,16 @@ class LevelUpWalker:
             if type(movement_id) is not int or movement_id <= 0:
                 raise ValueError("invalid movement ID")
         except Exception as exc:
-            self.next_walk = now + RETRY_DELAY
+            self.retry_at = now + RETRY_DELAY
             notes.append("Level UP: не удалось начать движение (" + type(exc).__name__ + "), повтор через 30 сек.")
             return notes
 
         self.move_id = movement_id
         self.walk_until = now + self.walk_seconds
-        self.next_walk = now + self.interval
+        intervals = int((now - self.next_walk) // self.interval) + 1
+        self.next_walk += intervals * self.interval
+        self.retry_at = 0.0
         self.walks += 1
         self.last_walk = self.wall()
-        notes.append(f"Level UP: прогулка №{self.walks} начата")
+        notes.append(f"Прогулка {self.walks} · началась")
         return notes

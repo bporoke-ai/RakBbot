@@ -936,9 +936,11 @@ def levelup_duration(info):
     return (f"{hours}ч " if hours else "") + f"{minutes:02d}м {seconds:02d}с"
 
 
-def record_levelup_walks(info, details, walks_before_worker):
+def record_levelup_walks(info, details):
     walker = details.get("levelup") or {}
-    info["walks"] = max(info.get("walks", 0), walks_before_worker + walker.get("walks", 0))
+    info["walks"] = max(info.get("walks", 0), walker.get("walks", 0))
+    if walker.get("walk_delay") is not None:
+        info["walk_delay"] = walker["walk_delay"]
     if walker.get("last_walk") is not None:
         info["last_walk"] = walker["last_walk"]
 
@@ -1023,8 +1025,9 @@ def levelup_board(shared, infos, ip, port):
         else:
             icon, text = "🟡", info["event"]
         if not info.get("story"):
-            walks = info.get("walks", walker.get("walks", 0))
-            text += f" · в игре {levelup_duration(info)} · прогулок {walks}"
+            walks = max(info.get("walks", 0), walker.get("walks", 0))
+            text += f" · в игре {levelup_duration(info)}"
+            text += f" · Прогулка {walks}" if walks else " · прогулок 0"
         extra = f" ↻{info['restarts']}" if info["restarts"] else ""
         lines.append(f"{icon} #{number} {info['nick']} — {text}{extra}")
     online = sum(1 for i in infos.values() if i["online"])
@@ -1072,18 +1075,19 @@ def levelup_summary(entry, details):
         lines.append("Режим: сюжет Дяди Славы (без автопрогулок и переподключения)")
         lines.extend(tutorial_summary(details, True).splitlines())
         return "\n".join(lines)
+    walks = max(info.get("walks", 0), walker.get("walks", 0))
     if walker.get("walking"):
-        lines.append("Сейчас: 🚶 идёт (2 сек.)")
+        lines.append(f"Прогулка {walks} · идёт")
     elif walker.get("next_walk_in") is not None:
         left = walker["next_walk_in"]
         lines.append(f"Следующая прогулка через: {left // 60} мин {left % 60} сек")
     else:
         lines.append("Следующая прогулка: после входа в игру")
     lines.append(f"В игре всего: {levelup_duration(info)}")
-    lines.append(f"Прогулок за запуск: {info.get('walks', walker.get('walks', 0))}")
-    last_walk = info.get("last_walk", walker.get("last_walk"))
+    lines.append(f"Прогулок за запуск: {walks}")
+    last_walk = walker.get("last_walk") or info.get("last_walk")
     if last_walk is not None:
-        lines.append("Последняя прогулка: " + time.strftime("%H:%M:%S", time.localtime(last_walk)))
+        lines.append(f"Прогулка {walks} началась в " + time.strftime("%H:%M:%S", time.localtime(last_walk)))
     lines.append(f"Переподключений: {info.get('restarts', 0)}")
     if info.get("started"):
         minutes = int(time.time() - info["started"]) // 60
@@ -1148,8 +1152,13 @@ async def run_levelup(shared, chat, number, ip, port, nick, password, proxy, inf
             if not failure:
                 info["event"] = "подключение"
                 try:
+                    walk_progress = {"walks": info.get("walks", 0)}
+                    if "walk_delay" in info:
+                        walk_progress["first_delay"] = info["walk_delay"]
                     process, status = await asyncio.to_thread(
-                        rakbot.launch, ip, port, nick, mode, password, proxy, bool(info.get("story")), not info.get("story"), True)
+                        rakbot.launch, ip, port, nick, mode, password, proxy, bool(info.get("story")), not info.get("story"), True,
+                        levelup_progress=walk_progress if not info.get("story") else None,
+                    )
                     password = None  # дальше пароль берётся из сохранённого профиля
                 except Exception as exc:
                     logging.getLogger(__name__).error("Level UP launch failed: %s", type(exc).__name__)
@@ -1159,13 +1168,12 @@ async def run_levelup(shared, chat, number, ip, port, nick, password, proxy, inf
                 entry = {"process": process, "status": status, "nick": nick, "endpoint": f"{ip}:{port}",
                          "proxy": bool(proxy), "tutorial_enabled": bool(info.get("story")), "levelup": True, "levelup_info": info}
                 entries[number] = entry
-                walks_before_worker = info.get("walks", 0)
                 deadline = loop.time() + 90
                 while not levelup_halted(shared, info) and process.poll() is None:
                     state_info = read_state_info(entry)
                     state = state_info.get("state", "connecting")
                     details = read_status(entry)
-                    record_levelup_walks(info, details, walks_before_worker)
+                    record_levelup_walks(info, details)
                     online = state in LEVELUP_ONLINE and (info.get("story") or world_evidence(state_info))
                     was_online = info["online"]
                     levelup_online(info, online)
@@ -1195,7 +1203,7 @@ async def run_levelup(shared, chat, number, ip, port, nick, password, proxy, inf
                 info["server_queue"] = False
                 await stop_process(entry)
                 details = read_status(entry)
-                record_levelup_walks(info, details, walks_before_worker)
+                record_levelup_walks(info, details)
                 if state not in LEVELUP_FAILED:
                     state = details.get("state", state)
                 failure = details.get("failure") or {}

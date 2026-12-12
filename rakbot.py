@@ -118,7 +118,8 @@ def get_profile(ip, port, nick, password=None):
     return path
 
 
-def launch(ip, port, nick, mode, password=None, proxy=None, tutorial=False, stats=False, levelup=False, cbt2=False):
+def launch(ip, port, nick, mode, password=None, proxy=None, tutorial=False, stats=False, levelup=False, cbt2=False,
+           *, levelup_progress=None):
     if cbt2 and (str(ip), int(port)) != ("80.66.82.19", 7030):
         raise ValueError("CBT-2 разрешён только для 80.66.82.19:7030")
     if cbt2:
@@ -133,6 +134,9 @@ def launch(ip, port, nick, mode, password=None, proxy=None, tutorial=False, stat
     env = {k: v for k, v in os.environ.items() if k not in {"BOT_TOKEN", "BOT_OWNER_ID", "BOT_PROXY", "_BBOT_WORKER_PROXY"}}
     if proxy:
         env["_BBOT_WORKER_PROXY"] = proxy
+    env.pop("_BBOT_LEVELUP_PROGRESS", None)
+    if levelup and not tutorial and levelup_progress:
+        env["_BBOT_LEVELUP_PROGRESS"] = json.dumps(levelup_progress, separators=(",", ":"))
     process = subprocess.Popen(
         [sys.executable, str(Path(__file__).resolve()), str(profile), mode, "tutorial" if (mode == "auto" or levelup) and tutorial else "approach"]
         + (["mm"] if stats else []) + (["levelup"] if levelup else []) + (["cbt2"] if cbt2 else []),
@@ -294,7 +298,10 @@ def worker(profile, mode, tutorial=False, stats=False, levelup=False, cbt2=False
           "stage": None, "select_row": None, "account_id": None, "line": None,
           "stats_text": None, "stats_saved": None, "refresh_at": None}
     mm_command = "/mm"
-    walker = LevelUpWalker() if levelup else None
+    walk_progress = os.environ.get("_BBOT_LEVELUP_PROGRESS") if levelup and not story_mode else None
+    walker = None
+    if levelup:
+        walker = LevelUpWalker(**json.loads(walk_progress)) if walk_progress else LevelUpWalker()
     mm_max_attempts = 6
     mm_retry_after = 10.0
     color_re = re.compile(r"\{[0-9A-Fa-f]{6,8}\}")
@@ -1387,6 +1394,8 @@ def worker(profile, mode, tutorial=False, stats=False, levelup=False, cbt2=False
                 report(network_failure or "connection_failed")
                 return 1
         while not stopping:
+            if walker is not None and not bot.session.connected:
+                walker.pause()
             if story_disconnected:
                 report("closed")
                 return 1
@@ -1681,12 +1690,16 @@ def worker(profile, mode, tutorial=False, stats=False, levelup=False, cbt2=False
                         with lock:
                             for line in notes:
                                 note(line)
+                stats_window_open = True
                 if mm["enabled"] and walker is not None:
                     save_and_refresh_stats(bot.api)
+                    walk_wait = walker.seconds_to_next()
+                    stats_timeout = 8 + mm_retry_after * (mm_max_attempts + 1)
+                    stats_window_open = (walk_wait is not None and not walker.walking
+                                         and (mm["sent_at"] is not None or walk_wait > stats_timeout))
                 if mm["enabled"] and kiosk_run is None and mm["stage"] not in ("done", "failed") \
                         and arrival_interaction is None and not interaction_reply.active() \
-                        and auth_state in ("authenticated", "submitted") \
-                        and (walker is None or walker.next_walk is not None):
+                        and auth_state in ("authenticated", "submitted") and stats_window_open:
                     now = time.monotonic()
                     with lock:
                         if mm["account_id"] is not None:
