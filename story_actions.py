@@ -119,6 +119,10 @@ def dialog_choice(stage, dialog, food_max_cost=580):
         return None
     style = dialog.get("dialog_style")
     if stage == "kiosk":
+        if (title == "еда и голод" and style == 0
+                and first in ("понятно", "хорошо", "далее", "закрыть", "ок") and not second
+                and "инвентар" in clean(body) and "голод" in clean(body)):
+            return {"r": 1, "i": ""}
         row = food_dialog_row(title, body, style, first, food_max_cost)
         return {"r": 1, "l": row} if row is not None else None
     if stage in BUY_TASKS and title == SHOP_TITLE and first == "купить" and style in (2,4,5):
@@ -294,8 +298,12 @@ class StoryActions:
             self.status = "Открыт другой диалог, проверьте «Диалоги»"
             return None
         key = "dialog"
+        label = "Ответ в меню «" + str(dialog.get("dialog_title", ""))[:40] + "»"
         if stage == "kiosk":
-            key = "food_buy"
+            if clean(dialog.get("dialog_title")) == "еда и голод":
+                key = "food_hint"
+            else:
+                key, label = "food_buy", "Выбор еды"
         elif "награду за прохождение этапа обучения" in clean(dialog.get("dialog_info")):
             key = "intermediate_reward"
         if key in self.sent or api.GetDialog() != dialog:
@@ -305,8 +313,7 @@ class StoryActions:
             if result is not False:
                 self.answered_dialog = dict(dialog)
             return result
-        return self._once(key, respond, "Выбор еды" if stage == "kiosk" else
-                          "Ответ в меню «" + str(dialog.get("dialog_title", ""))[:40] + "»")
+        return self._once(key, respond, label)
 
     def tick_shop(self, api, stage, labels, position, ready):
         if self.disconnected or stage not in BUY_TASKS or not ready or not valid_point(position):

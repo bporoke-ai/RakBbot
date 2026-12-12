@@ -6,6 +6,12 @@ import time
 from story_gps import point
 from tutorial import KIOSK_TASK, kiosk_marker, normalize, slava_positions
 
+INTERACTION_DELAY = 0.6
+MENU_TIMEOUT = 4.0
+MAX_REQUESTS = 4
+ARRIVAL = 0.35
+COUNTER_ARRIVAL = 0.15
+
 # Player positions in 1000163617.mp4, 00:10–00:15. Only this spawn has a recorded kiosk.
 START = (2748.46, -2442.06, 21.81)
 PATH = ((2748.44, -2439.89, 21.81), (2747.09, -2431.48, 21.81),
@@ -85,8 +91,8 @@ def near(pos, target):
     return target and math.dist(pos, target) <= 40 and abs(pos[2] - target[2]) <= 4
 
 
-def kiosk_target(pos, icons, labels, pickups, checkpoint, previous=None):
-    """A lone quest icon is usable on foot, but never invent a pickup ID."""
+def kiosk_target(pos, icons, labels, pickups, checkpoint, previous=None, recorded=False):
+    """Find the walk target and the live pickup that belongs to it."""
     npcs = list(slava_positions(labels))
     if point(previous):
         npcs.append(previous)
@@ -102,18 +108,40 @@ def kiosk_target(pos, icons, labels, pickups, checkpoint, previous=None):
     named = [point(l.get("position")) for l in labels if isinstance(l, dict)
              and normalize(l.get("text")).replace("ё", "е") in TITLES]
     named = [p for p in named if usable(p)]
-    if len(named) == 1:
-        return (named[0][0], named[0][1], pos[2]), None, "вывеска"
     pin = point(checkpoint[:3]) if isinstance(checkpoint, (tuple, list)) else None
     unique = {tuple(m["position"]) for m in markers.values()}
-    if len(unique) == 1:
-        target = unique.pop()
-        if usable(pin) and math.dist(target, pin) < 2:
-            return pin, None, "метка задания"
-        return target, None, "метка карты"
-    if usable(pin) and (not unique or sum(math.dist(pin, p) < 2 for p in unique) == 1):
-        return pin, None, "метка задания"
-    return None, None, None
+    if len(named) == 1:
+        anchor, source = named[0], "вывеска"
+    elif usable(pin) and (not unique or sum(math.dist(pin, p) < 2 for p in unique) == 1):
+        anchor, source = pin, "метка задания"
+    elif len(unique) == 1:
+        anchor, source = unique.pop(), "метка карты"
+    elif recorded and near(pos, PATH[-1]):
+        anchor, source = PATH[-1], "точка у прилавка из записи"
+    else:
+        return None, None, None
+
+    # A late pickup can arrive without its paired icon, or with a different
+    # model/type. Match it to a specific kiosk anchor and reject ambiguity.
+    candidates = []
+    for pickup_id, pickup in pickups.items():
+        if type(pickup_id) is not int or pickup_id < 0 or not isinstance(pickup, dict):
+            continue
+        known_model = pickup.get("model_id") == 19132
+        known_type = pickup.get("spawn_type") == 23
+        if not (known_model or known_type):
+            continue
+        location = point([pickup.get(axis) for axis in ("x", "y", "z")])
+        if not usable(location):
+            continue
+        match_radius = 3.5 if known_model and known_type else 2
+        if math.dist(location[:2], anchor[:2]) <= match_radius and abs(location[2] - anchor[2]) <= 2:
+            candidates.append((location, pickup_id))
+    if len(candidates) == 1:
+        location, pickup_id = candidates[0]
+        return location, pickup_id, source + " и точка взаимодействия"
+    target = (anchor[0], anchor[1], pos[2]) if source == "вывеска" else anchor
+    return target, None, source
 
 
 class KioskRun:
@@ -123,8 +151,12 @@ class KioskRun:
         self.open = self.closed = self.plain = False
         self.opened_at = self.next_try = 0.0
         self.rows = None
-        self.attempts = self.path_index = self.retries = 0
+        self.path_index = self.retries = 0
+        self.requests = set()
+        self.last_request = None
         self.move_id = self.destination = None
+        self.standing_at = None
+        self.standing_since = 0.0
         self.recorded = bool(self.previous and math.dist(START, self.previous) <= 3)
         self.buy_at = None
         self.unsafe = False
@@ -143,7 +175,10 @@ class KioskRun:
             menu = "нет распознанных строк меню"
         else:
             menu = f"строк в меню {len(self.rows)}"
-        return f"Попыток открыть киоск {self.attempts}/3 · {menu}"
+        summary = f"Попыток открыть киоск {len(self.requests)} · {menu}"
+        if self.last_request:
+            summary += f" · последнее действие {self.last_request}"
+        return summary
 
     def receive(self, data):
         self.generation += 1
@@ -207,42 +242,71 @@ class KioskRun:
         pos = point(api.getbotposition())
         if not ready or not pos or api.getbotinterior() != 0 or api.getbotsyncstate() != "onfoot":
             self.stop(api)
+            self.standing_at = None
             return "Киоск · жду управления персонажем на улице"
-        target, pickup, source = kiosk_target(pos, icons, labels, api.getallpickups(), checkpoint, self.previous)
         if math.dist(pos, START) <= 3:
             self.recorded = True
-        elif math.dist(pos, PATH[-1]) <= 0.35:
+        elif math.dist(pos, PATH[-1]) <= COUNTER_ARRIVAL:
             self.recorded, self.path_index = True, len(PATH)
+        target, pickup, source = kiosk_target(pos, icons, labels, api.getallpickups(),
+                                              checkpoint, self.previous, self.recorded)
+        arrival = COUNTER_ARRIVAL
         if self.recorded and (target is None or math.dist(target, PATH[-1]) <= 2):
-            while self.path_index < len(PATH) and math.dist(pos, PATH[self.path_index]) <= 0.35:
+            while self.path_index < len(PATH):
+                threshold = ARRIVAL if self.path_index < len(PATH) - 1 else COUNTER_ARRIVAL
+                if math.dist(pos, PATH[self.path_index]) > threshold:
+                    break
                 self.path_index += 1
                 self.retries = 0
             if self.path_index < len(PATH):
                 target = PATH[self.path_index]
+                arrival = threshold
                 source = f"точка {self.path_index+1}/{len(PATH)}"
-            elif pickup is None:
+            elif pickup is None or (math.dist(target[:2], PATH[-1][:2]) <= 0.6
+                                    and abs(target[2] - PATH[-1][2]) <= 1.5):
                 target = PATH[-1]
                 source = "точка у прилавка"
         if not near(pos, target):
             self.stop(api)
+            self.standing_at = None
             return "Киоск · нет однозначной метки в пределах 40 м"
         if self.destination != target and self.move_id is not None:
             self.stop(api)
-        if math.dist(pos, target) > 0.35:
+        if math.dist(pos, target) > arrival:
+            self.standing_at = None
             return self._walk(api, pos, target, source, now)
         self.stop(api)
         if api.getbottargetposition() is not None:
+            self.standing_at = None
             return "Киоск · жду остановки у прилавка"
+        if self.standing_at != target:
+            self.standing_at, self.standing_since = target, now
+        if now - self.standing_since < INTERACTION_DELAY:
+            return "Киоск · в точке у прилавка, жду синхронизации"
         if now < self.next_try:
             return self.status
-        if self.attempts >= 3:
-            return "Киоск · меню не пришло за 3 попытки, проверьте «Интерфейсы»"
         if self.open or self.closed:
             return self.status
-        self.attempts += 1
-        self.next_try = now + 3.0
-        if pickup is not None and self.attempts == 1:
-            api.SendPickup(pickup)
-            return f"Киоск · активировал точку {pickup}, жду меню"
-        api.pickup_interact(18)
-        return f"Киоск · нажал взаимодействие {self.attempts}/3, жду меню"
+        if len(self.requests) >= MAX_REQUESTS:
+            return "Киоск · меню не получено, см. «ЛОГ» → «Подробно»"
+
+        # Send the button event with the pickup the server just streamed.
+        # If needed, also try the ordinary pickup event at this same point.
+        options = [("interact", pickup), ("pickup", pickup)] if pickup is not None else []
+        options.append(("interact", 18))
+        for action, pickup_id in options:
+            request = (action, pickup_id)
+            if request in self.requests:
+                continue
+            self.requests.add(request)
+            self.next_try = now + MENU_TIMEOUT
+            label = "взаимодействие" if action == "interact" else "вход в точку"
+            self.last_request = f"{label} ID {pickup_id}, XYZ {tuple(round(v, 2) for v in pos)}"
+            if action == "interact":
+                api.pickup_interact(pickup_id)
+            else:
+                api.SendPickup(pickup_id)
+            return f"Киоск · {label} ID {pickup_id}, жду меню"
+        if pickup is None:
+            return "Киоск · меню не пришло, жду ID точки от сервера"
+        return "Киоск · меню не получено, см. «ЛОГ» → «Подробно»"

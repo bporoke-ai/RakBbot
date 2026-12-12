@@ -80,7 +80,11 @@ class KioskTests(unittest.TestCase):
             self.tick()
             self.assertEqual(self.api.MoveToCoord.call_args.args, target)
         self.api.getbotposition.return_value = PATH[-1]
-        self.tick()
+        with patch("time.monotonic", return_value=2):
+            self.tick()
+            self.api.pickup_interact.assert_not_called()
+        with patch("time.monotonic", return_value=3):
+            self.tick()
         self.api.pickup_interact.assert_called_once_with(18)
         self.api.SendPickup.assert_not_called()
 
@@ -100,6 +104,42 @@ class KioskTests(unittest.TestCase):
         target, key, _ = kiosk_target(position, icons, [], {9: pickup}, None)
         self.assertEqual((target, key), ((10.4, 5, 0.1), 9))
         self.assertIsNone(kiosk_target(position, icons, [], {9: pickup, 10: pickup}, None)[1])
+
+    def test_interact_with_server_pickup_id_and_regular_pickup_fallback(self):
+        pos = (10, 5, 0)
+        checkpoint = (*pos, 2)
+        self.api.getbotposition.return_value = pos
+        self.api.getallpickups.return_value = {
+            409: dict(x=10, y=5, z=0, model_id=19132, spawn_type=23),
+            201: dict(x=20, y=5, z=0, model_id=19132, spawn_type=23),
+        }
+        for now in (1, 2, 6, 10, 14, 18):
+            self.run_state.approach(self.api, {}, [], checkpoint, True, now)
+        self.assertEqual([call.args for call in self.api.pickup_interact.call_args_list],
+                         [(409,), (18,)])
+        self.api.SendPickup.assert_called_once_with(409)
+        self.assertIn("XYZ", self.run_state.describe())
+
+    def test_late_live_pickup_after_unanswered_button(self):
+        pos = (10, 5, 0)
+        self.api.getbotposition.return_value = pos
+        checkpoint = (*pos, 2)
+        for now in (1, 2, 6, 10):
+            self.run_state.approach(self.api, {}, [], checkpoint, True, now)
+        self.api.pickup_interact.assert_called_once_with(18)
+        self.api.getallpickups.return_value = {112: dict(x=10, y=5, z=0, model_id=19132, spawn_type=23)}
+        self.run_state.approach(self.api, {}, [], checkpoint, True, 11)
+        self.assertEqual([call.args for call in self.api.pickup_interact.call_args_list],
+                         [(18,), (112,)])
+
+    def test_food_hint_does_not_consume_food_purchase(self):
+        self.api.GetDialog.return_value = dialog("Еда и голод", "Следи за голодом через инвентарь",
+                                                 "Понятно", style=0)
+        self.tick()
+        self.api.SendDialogResponse.assert_called_once_with(r=1, i="")
+        self.run_state.receive({"o": 1, "items": FOOD})
+        self.tick()
+        self.api.setbotfood.assert_called_once_with(42)
 
     def test_open_then_delayed_rows_during_freeze(self):
         with patch("time.monotonic", return_value=2):
