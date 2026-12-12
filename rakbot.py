@@ -838,9 +838,9 @@ def worker(profile, mode, tutorial=False, stats=False, levelup=False, cbt2=False
 
     @emitter.on("onconnect", sync=True)
     def on_connected(api):
-        nonlocal network_failure, world_seen, arrival_interaction
+        nonlocal network_failure, last_failure, world_seen, arrival_interaction
         with lock:
-            network_failure = None
+            network_failure = last_failure = None
             world_seen = False
             arrival_interaction = None
             interaction_reply.reset()
@@ -1245,9 +1245,11 @@ def worker(profile, mode, tutorial=False, stats=False, levelup=False, cbt2=False
                 elif not slava_interaction_ready(tutorial_task, map_icons, nearby_labels,
                                                   (character or {}).get("position"), approach.goal):
                     approach_status = prefix + "У точки Дяди Славы, жду именную надпись NPC"
-            if (state in ("authenticated", "submitted") and tutorial_task
-                    and (server_position is not None or (spawn_queued and approach.route))):
-                world_seen = True
+            if state in ("authenticated", "submitted"):
+                if levelup and not story_mode:
+                    world_seen = spawn_options is None and (spawn_queued or server_position is not None)
+                elif tutorial_task and (server_position is not None or (spawn_queued and approach.route)):
+                    world_seen = True
             in_world = state in ("authenticated", "submitted") and world_seen
             if last_task_key and last_task_key != APPROACH_TASK:
                 approach_status = None
@@ -1257,7 +1259,8 @@ def worker(profile, mode, tutorial=False, stats=False, levelup=False, cbt2=False
                 action_status = kiosk_run.status
             kiosk_summary = kiosk_run.describe() if kiosk_run is not None else None
             last_interaction = interaction_reply.snapshot()
-            progress = (approach_status, action_status, tutorial_task, kiosk_summary, last_interaction)
+            walk_progress = (walker.walks, walker.walking) if walker is not None else None
+            progress = (approach_status, action_status, tutorial_task, kiosk_summary, last_interaction, walk_progress)
         summary = (state, in_world)
         changed = summary != last_state
         if changed:
