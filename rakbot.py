@@ -1436,7 +1436,7 @@ def worker(profile, mode, tutorial=False, stats=False, levelup=False, cbt2=False
                             with lock:
                                 note("Ошибка авто-выбора спавна (" + type(exc).__name__ + ")")
                 manual = manual_control_pending()
-                routed = update_approach(bot.api, auth_state, manual)
+                routed = (not levelup or story_mode) and update_approach(bot.api, auth_state, manual)
                 find_slava_marker = approach.allow_fallback and normalize(tutorial_task) == APPROACH_TASK
                 if manual:
                     # Manual control takes priority for this stage; no automatic retry.
@@ -1662,16 +1662,16 @@ def worker(profile, mode, tutorial=False, stats=False, levelup=False, cbt2=False
                 press_on_arrival(bot.api, auth_state)
                 if walker is not None and auth_state in ("authenticated", "submitted"):
                     with lock:
-                        in_world = server_position is not None or spawn_queued
                         options = spawn_options
+                        in_world = options is None and (server_position is not None or spawn_queued)
+                        spawn = spawn_number
                         blocked = frozen is True or bool(tutorial_npc or npc_keys)
-                    approach_busy = routed and not (approach.arrived or approach.failed or approach.manual)
-                    ready = (not blocked and not approach_busy and not manual and not manual_control_pending()
+                    ready = (not blocked and not manual and not manual_control_pending()
                              and mm["stage"] not in ("menu_requested", "stats_requested")
                              and bot.api.getbotsyncstate() == "onfoot"
                              and bot.api.getbottargetposition() is None)
                     try:
-                        notes = walker.tick(bot.api, in_world, ready, options, allow_walk=not story_mode)
+                        notes = walker.tick(bot.api, in_world, ready, options, allow_walk=not story_mode, spawn=spawn)
                     except Exception as exc:
                         notes = ["Level UP: ошибка шага (" + type(exc).__name__ + ")"]
                     if notes:

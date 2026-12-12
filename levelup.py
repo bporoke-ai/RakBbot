@@ -7,11 +7,14 @@ import math
 import random
 import time
 
+from story_gps import point
+
 WALK_SECONDS = 2.0        # сколько секунд держим движение вперёд
 WALK_INTERVAL = 600.0     # каждые 10 минут
-FIRST_DELAY = 15.0        # пауза после входа в мир перед первой прогулкой
+FIRST_DELAY = WALK_INTERVAL
 RETRY_DELAY = 30.0        # если в момент прогулки персонаж не готов (диалог, заморозка…)
-WALK_DISTANCE = 25.0      # цель далеко, чтобы за 2 секунды её не достичь; движение прерываем сами
+WALK_DISTANCE = 3.0      # радиус прогулок вокруг точки появления
+WALK_SPEED = 0.75         # метров в секунду
 SPAWN_RETRY = 30.0        # как часто повторно выбирать спавн, если меню ещё открыто
 KEYS_MODE = "always"      # клавиши во время движения: движок сам нажимает «вперёд» (см. docs/MOVEMENT.md)
 
@@ -35,7 +38,8 @@ class LevelUpWalker:
         self.next_walk = None
         self.walk_until = None
         self.move_id = None
-        self.back_heading = None
+        self.origin = None
+        self.spawn = None
         self.spawn_at = None
 
     @property
@@ -52,13 +56,14 @@ class LevelUpWalker:
         return {"walks": self.walks, "last_walk": self.last_walk, "walking": self.walking,
                 "next_walk_in": None if left is None else round(left)}
 
-    def tick(self, api, in_world, ready, spawn_options=None, allow_walk=True):
+    def tick(self, api, in_world, ready, spawn_options=None, allow_walk=True, *, spawn=None):
         """Один шаг. Возвращает список заметок для журнала бота."""
         notes = []
         now = self.clock()
 
-        if self.walk_until is not None:
-            if now >= self.walk_until:
+        spawn_changed = spawn != self.spawn
+        if self.walking:
+            if spawn_changed or not in_world or not allow_walk or now >= self.walk_until:
                 self.walk_until = None
                 movement_id, self.move_id = self.move_id, None
                 try:
@@ -66,7 +71,12 @@ class LevelUpWalker:
                         notes.append("Level UP: прогулка 2 сек. завершена")
                 except Exception as exc:
                     notes.append("Level UP: ошибка остановки движения (" + type(exc).__name__ + ")")
-            return notes
+            if not spawn_changed:
+                return notes
+
+        if spawn_changed:
+            self.reset()
+            self.spawn = spawn
 
         first_spawn = next((v for v in (spawn_options or []) if type(v) is int), None)
         if first_spawn is not None and (self.spawn_at is None or now - self.spawn_at >= SPAWN_RETRY):
@@ -83,6 +93,11 @@ class LevelUpWalker:
             return notes
 
         if self.next_walk is None:
+            if not ready:
+                return notes
+            self.origin = point(api.getbotposition())
+            if self.origin is None:
+                return notes
             self.next_walk = now + self.first_delay
             notes.append(f"Level UP: в игре, первая прогулка через {int(self.first_delay)} сек.")
             return notes
@@ -94,17 +109,23 @@ class LevelUpWalker:
             return notes
 
         try:
-            x, y, z = api.getbotposition()
-            heading = self.back_heading
-            if heading is None:
-                heading = self.rng.uniform(0.0, 2.0 * math.pi)
-                back = (heading + math.pi) % (2.0 * math.pi)
-            else:
-                back = None
+            position = point(api.getbotposition())
+            if position is None:
+                raise ValueError("missing position")
+            if math.dist(position, self.origin) > self.distance:
+                self.next_walk = now + RETRY_DELAY
+                return ["Level UP: персонаж отошёл от спавна, прогулка отложена"]
+            x, y, z = position
+            origin_x, origin_y, _ = self.origin
+            dx, dy = origin_x - x, origin_y - y
+            heading = math.atan2(dy, dx) if math.hypot(dx, dy) >= 0.2 else self.rng.uniform(0.0, 2.0 * math.pi)
+            # PyRakBR uses distance per nominal sync interval, not meters per second.
+            sync = api.session.sync
+            step = WALK_SPEED * (sync.rate_player_min + sync.rate_player_max) * 0.5
             movement_id = api.MoveToCoord(
-                x + self.distance * math.cos(heading), y + self.distance * math.sin(heading), z,
-                mode="walk", movement_keys_mode=KEYS_MODE,
-                movement_direction_control=(True, True, 0), stop_on_dialog=False,
+                origin_x + self.distance * math.cos(heading), origin_y + self.distance * math.sin(heading), z,
+                mode="walk", coord_delay=step, randomization=0, accel_time=0.0,
+                movement_keys_mode=KEYS_MODE, movement_direction_control=(True, True, 0), stop_on_dialog=False,
             )
             if type(movement_id) is not int or movement_id <= 0:
                 raise ValueError("invalid movement ID")
@@ -113,8 +134,6 @@ class LevelUpWalker:
             notes.append("Level UP: не удалось начать движение (" + type(exc).__name__ + "), повтор через 30 сек.")
             return notes
 
-        # Следующая прогулка идёт в обратную сторону, чтобы бот не уходил от точки спавна.
-        self.back_heading = back
         self.move_id = movement_id
         self.walk_until = now + self.walk_seconds
         self.next_walk = now + self.interval

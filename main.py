@@ -435,7 +435,7 @@ async def show_settings(update, context, toggle=False, tutorial_toggle=False):
     if enabled and not proxy_configured():
         message += "\nАдрес прокси отсутствует или имеет неверный формат."
     message += "\nАдрес: " + ("сохранён" if proxy_configured() else "не задан")
-    message += "\nВо всех режимах боты пропускают катсцены и подбегают к Дяде Славе на старте обучения."
+    message += "\nВо всех режимах боты пропускают катсцены. В Level UP без сюжета боты остаются у спавна."
     message += "\nВ режиме «Авто» " + ("бот отвечает NPC и выполняет знакомые этапы." if tutorial else "диалог и задания проходят вручную.")
     message += "\nИзменение применяется к следующему запуску, текущие подключения не меняются."
     markup = keyboard([
@@ -886,8 +886,8 @@ async def choose_levelup_story(update, context, enabled):
         f"Шаг 3/3. Отправьте до {limit} аккаунтов одним сообщением, по одному в строке:\n\n"
         "Nick_Surname пароль | сюжет\nNick_Surname - | без сюжета\n\n"
         "Суффикс необязателен: без него применяется выбранный режим.\n"
-        "Оба режима пропускают катсцены и ведут к Дяде Славе на старте обучения.\n"
-        "Без сюжета диалог с ним нужно начать вручную.\n"
+        "Оба режима пропускают катсцены. С сюжетом бот идёт к Дяде Славе.\n"
+        "Без сюжета бот остаётся у спавна и ходит по 2 секунды каждые 10 минут.\n"
         "«-» вместо пароля — аккаунта ещё нет, бот зарегистрирует его со случайным паролем.\n"
         "Сообщение с паролями будет удалено, но Telegram не является защищённым хранилищем паролей.",
         reply_markup=keyboard([[("↩ Отмена", "menu")]]))
@@ -991,8 +991,6 @@ def levelup_board(shared, infos, ip, port):
             if info.get("story"):
                 text = "сюжет: " + str(details.get("tutorial_task") or "ожидает начало")[:100]
                 text += " [" + str(details.get("spawn_approach") or details.get("story_action_status") or details.get("tutorial") or "ожидание")[:80] + "]"
-            elif details.get("spawn_approach") and not (walker.get("walking") or walker.get("walks")):
-                text = str(details["spawn_approach"])[:100]
             else:
                 text = f"прогулок {walker.get('walks', 0)}, {nxt}" + (f", ур. {level}" if level else "")
         else:
@@ -1044,8 +1042,6 @@ def levelup_summary(entry, details):
         lines.append("Режим: сюжет Дяди Славы (без автопрогулок и переподключения)")
         lines.extend(tutorial_summary(details, True).splitlines())
         return "\n".join(lines)
-    if details.get("spawn_approach"):
-        lines.append(str(details["spawn_approach"])[:250])
     if walker.get("walking"):
         lines.append("Сейчас: 🚶 идёт (2 сек.)")
     elif walker.get("next_walk_in") is not None:
