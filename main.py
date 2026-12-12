@@ -752,8 +752,8 @@ async def run_batch(shared, accounts, ip, port, mode, progress, proxy=None, tuto
                 results = await asyncio.to_thread(configured_test, proxy)
                 if shared["stop_launch"]:
                     break
-                if len(results) != 4 or not all(line.startswith("✅") for line in results):
-                    await publish("Очередь остановлена: прокси не прошёл UDP-проверку", final=True)
+                if not results.ok:
+                    await publish("Очередь остановлена: контрольный тест SOCKS5 не прошёл", final=True)
                     return
             await publish(f"Подключение бота #{number} из {len(accounts)}")
             if shared["stop_launch"]:
@@ -1137,12 +1137,12 @@ async def run_levelup(shared, chat, number, ip, port, nick, password, proxy, inf
             if proxy:
                 info["event"] = "проверка прокси"
                 results = await asyncio.to_thread(configured_test, proxy)
-                if len(results) != 4 or not all(line.startswith("✅") for line in results):
+                if not results.ok:
                     if not ever_online:
-                        await fatal_stop("прокси не прошёл UDP-проверку")
+                        await fatal_stop("контрольный тест SOCKS5 не прошёл")
                         return
                     state = "transport_error"
-                    failure = {"reason": "прокси временно не прошёл UDP-проверку"}
+                    failure = {"reason": "контрольный тест SOCKS5 временно не прошёл"}
             if levelup_halted(shared, info):
                 return
             if not failure:
@@ -1884,9 +1884,9 @@ async def button_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
         try:
             title = "🧪 Локальный тест SOCKS5" if local else "🔍 Проверка SOCKS5"
             result = await asyncio.to_thread(local_test) if local else await asyncio.to_thread(configured_test, proxy)
-            note = ("Только localhost; внешний IP не меняется." if local else
-                    "Один DNS-запрос через UDP. Совместимость с игровым сервером не проверяется.")
-            await show_screen(update, title + "\n\n" + "\n".join(result) + "\n\n" + note,
+            note = ("Тест выполнен на localhost." if local else
+                    "Тест проверяет только DNS через прокси. Связь с игровым сервером проверяется при входе бота.")
+            await show_screen(update, title + "\n\n" + "\n".join(result.lines) + "\n\n" + note,
                                            reply_markup=keyboard([[("↩ Настройки", "settings")]]))
         except OSError:
             await show_screen(update, "Не удалось запустить сетевой тест.", reply_markup=keyboard([[("↩ Настройки", "settings")]]))
