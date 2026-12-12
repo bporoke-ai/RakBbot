@@ -372,11 +372,16 @@ class StoryActions:
         generation = run.generation
         now = time.monotonic()
         dialog = api.GetDialog()
+        pending_dialog = self.pending_dialog(dialog)
         hint = run.food_hint
         notice_at = run.food_notice_at
         guide_pending = run.guide_open and "kiosk_guide_close" not in self.sent
-        if (blocked or self.pending_dialog(dialog) or run.open or run.closed or hint or guide_pending
-                or notice_at is not None or "food_buy" in self.sent):
+        guide_menu_at = None
+        if notice_at is None and not blocked and not pending_dialog and "food_buy" not in self.sent:
+            guide_menu_at = run.client_food_menu_at(api)
+        client_menu_at = notice_at if notice_at is not None else guide_menu_at
+        if (blocked or pending_dialog or run.open or run.closed or hint or guide_pending
+                or client_menu_at is not None or "food_buy" in self.sent):
             run.stop(api)
         if generation != run.generation or (current and not current()):
             return None
@@ -385,32 +390,34 @@ class StoryActions:
                 self.status = "Киоск · задание не сменилось, повтор покупки отключён"
         elif blocked:
             self.status = "Киоск · жду завершения диалога NPC"
-        elif self.pending_dialog(dialog):
+        elif pending_dialog:
             self.tick_dialog(api, "kiosk", dialog)
         elif guide_pending:
             self._once("kiosk_guide_close", lambda: run.dismiss_guide(api, now),
-                       f"Киоск · закрытие подсказки {KIOSK_GUIDE_INTERFACE}")
+                       f"Киоск · закрытие подсказки {KIOSK_GUIDE_INTERFACE}, ID {run.guide_id}")
         elif hint and hint == run.food_hint and "food_hint" not in self.sent:
             hint_type, hint_id, button = hint
             self._once("food_hint", lambda: api.send_notification_response(
                 notification_type=hint_type, notification_s=hint_id, button=button),
                 "Киоск · подсказка «Еда и голод»")
-        elif run.open or (not run.closed and notice_at is not None):
+        elif run.open or (not run.closed and client_menu_at is not None):
             if run.rows is not None:
                 self.tick_food(api, "kiosk", run.rows)
-            elif now - (run.opened_at if run.open else notice_at) < 3:
+            elif now - (run.opened_at if run.open else client_menu_at) < 3:
                 self.status = ("Киоск · меню открыто, жду список блюд" if run.open else
-                               "Киоск · игра предложила выбрать еду, жду список")
+                               "Киоск · игра предложила выбрать еду, жду список" if notice_at is not None else
+                               "Киоск · после подсказки жду список блюд")
             else:
                 item_id = self.config.get("food_client_choice")
                 # The menu may be client-side. Require its open signal or the
-                # specific in-game prompt to select food after interaction.
+                # specific in-game signal to select food after interaction.
                 cap = self.config.get("food_max_cost", 580)
-                ready_for_choice = run.plain or notice_at is not None
+                ready_for_choice = run.plain or client_menu_at is not None
                 if (ready_for_choice and not run.unsafe and type(item_id) is int and item_id > 0
                         and type(cap) is int and cap >= 580):
+                    label = "Киоск · после подсказки" if guide_menu_at is not None else "Киоск"
                     self._once("food_buy", lambda: api.setbotfood(item_id),
-                               f"Киоск · ID {item_id} из настроек, цена не передана")
+                               f"{label} · выбор ID {item_id}, цена не передана")
                 else:
                     self.status = "Киоск · список блюд не распознан, см. «Интерфейсы»"
         elif run.closed:

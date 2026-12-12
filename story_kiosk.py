@@ -15,6 +15,7 @@ COUNTER_ARRIVAL = 0.15
 PICKUP_ALIGNMENT = 0.8
 # Observed at the kiosk step with {"o": 1, "id": ...}. The video shows a guide here.
 KIOSK_GUIDE_INTERFACE = 87
+FOOD_GUIDE_ID = 23
 GUIDE_MENU_WAIT = 3.0
 GUIDE_ID = re.compile(r"[A-Za-z0-9_.-]{1,48}")
 # The interaction example in the pinned PyRakBR API is also used for Slava.
@@ -201,6 +202,10 @@ class KioskRun:
         self.food_hint = None
         self.guide_id = None
         self.guide_open = False
+        self.food_guide_point = None
+        self.food_guide_pickup = None
+        self.food_guide_close_sent_at = None
+        self.food_guide_packet_count = 0
         self.retry_after_guide = False
         self.target_status = None
         self.move_id = self.destination = None
@@ -234,7 +239,7 @@ class KioskRun:
     def receive(self, data):
         self.menu_events += 1
         if data.get("c") == 1 and data.get("o") != 1:
-            if not self.open and self.food_notice_at is None:
+            if not self.open and self.food_notice_at is None and self.food_guide_close_sent_at is None:
                 # The server may clear the GUI while streaming in the area.
                 # A close with no previous open should not stop the approach.
                 return
@@ -301,17 +306,44 @@ class KioskRun:
             return None
         self.guide_open = True
         self.guide_id = guide_id
+        # In the live kiosk trace the contextual button opened guide 23, then
+        # the target disappeared. The video shows the food menu after this guide.
+        if (guide_id in (FOOD_GUIDE_ID, str(FOOD_GUIDE_ID)) and self.last_button == CONTEXT_INTERACTION
+                and self.last_pickup is not None and self.standing_at is not None):
+            self.food_guide_pickup = self.last_pickup
+            self.food_guide_point = self.standing_at
         self.generation += 1
         return f"Киоск · получена подсказка {KIOSK_GUIDE_INTERFACE}, ID {guide_id}"
 
     def dismiss_guide(self, api, now):
         if not self.guide_open:
             return False
-        result = api.close_interface(KIOSK_GUIDE_INTERFACE)
+        food_guide = self.guide_id in (FOOD_GUIDE_ID, str(FOOD_GUIDE_ID))
+        if food_guide:
+            self.food_guide_packet_count = self.menu_packets
+            result = api.send_json(KIOSK_GUIDE_INTERFACE, {"c": 1, "id": self.guide_id})
+        else:
+            result = api.close_interface(KIOSK_GUIDE_INTERFACE)
         if result is not False:
             self.next_try = now + GUIDE_MENU_WAIT
             self.retry_after_guide = True
+            if food_guide and self.food_guide_point is not None:
+                self.food_guide_close_sent_at = now
         return result
+
+    def client_food_menu_at(self, api):
+        """Recognize the client-only menu after the observed food guide and pickup."""
+        if (self.food_guide_close_sent_at is None or self.open or self.closed
+                or self.guide_id not in (FOOD_GUIDE_ID, str(FOOD_GUIDE_ID))
+                or self.menu_packets != self.food_guide_packet_count):
+            return None
+        pos = point(api.getbotposition())
+        if (pos is None or math.dist(pos, self.food_guide_point) > 1
+                or api.getbotinterior() != 0 or api.getbotsyncstate() != "onfoot"):
+            return None
+        if self.food_guide_pickup in api.getallpickups():
+            return None
+        return self.food_guide_close_sent_at
 
     def stop(self, api):
         if self.move_id is not None:
