@@ -991,7 +991,7 @@ def levelup_board(shared, infos, ip, port):
             if info.get("story"):
                 text = "сюжет: " + str(details.get("tutorial_task") or "ожидает начало")[:100]
                 text += " [" + str(details.get("spawn_approach") or details.get("story_action_status") or details.get("tutorial") or "ожидание")[:80] + "]"
-            elif details.get("spawn_approach"):
+            elif details.get("spawn_approach") and not (walker.get("walking") or walker.get("walks")):
                 text = str(details["spawn_approach"])[:100]
             else:
                 text = f"прогулок {walker.get('walks', 0)}, {nxt}" + (f", ур. {level}" if level else "")
@@ -1046,7 +1046,7 @@ def levelup_summary(entry, details):
         return "\n".join(lines)
     if details.get("spawn_approach"):
         lines.append(str(details["spawn_approach"])[:250])
-    elif walker.get("walking"):
+    if walker.get("walking"):
         lines.append("Сейчас: 🚶 идёт (2 сек.)")
     elif walker.get("next_walk_in") is not None:
         left = walker["next_walk_in"]

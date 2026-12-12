@@ -34,6 +34,7 @@ class LevelUpWalker:
         """Вызывать при (пере)подключении: таймеры привязаны к сессии."""
         self.next_walk = None
         self.walk_until = None
+        self.move_id = None
         self.back_heading = None
         self.spawn_at = None
 
@@ -59,9 +60,10 @@ class LevelUpWalker:
         if self.walk_until is not None:
             if now >= self.walk_until:
                 self.walk_until = None
+                movement_id, self.move_id = self.move_id, None
                 try:
-                    api.StopMoveToCoord()
-                    notes.append("Level UP: прогулка 2 сек. завершена")
+                    if api.StopMoveToCoord(movement_id=movement_id):
+                        notes.append("Level UP: прогулка 2 сек. завершена")
                 except Exception as exc:
                     notes.append("Level UP: ошибка остановки движения (" + type(exc).__name__ + ")")
             return notes
@@ -99,8 +101,13 @@ class LevelUpWalker:
                 back = (heading + math.pi) % (2.0 * math.pi)
             else:
                 back = None
-            api.MoveToCoord(x + self.distance * math.cos(heading), y + self.distance * math.sin(heading), z,
-                            mode="walk", movement_keys_mode=KEYS_MODE, stop_on_dialog=False)
+            movement_id = api.MoveToCoord(
+                x + self.distance * math.cos(heading), y + self.distance * math.sin(heading), z,
+                mode="walk", movement_keys_mode=KEYS_MODE,
+                movement_direction_control=(True, True, 0), stop_on_dialog=False,
+            )
+            if type(movement_id) is not int or movement_id <= 0:
+                raise ValueError("invalid movement ID")
         except Exception as exc:
             self.next_walk = now + RETRY_DELAY
             notes.append("Level UP: не удалось начать движение (" + type(exc).__name__ + "), повтор через 30 сек.")
@@ -108,6 +115,7 @@ class LevelUpWalker:
 
         # Следующая прогулка идёт в обратную сторону, чтобы бот не уходил от точки спавна.
         self.back_heading = back
+        self.move_id = movement_id
         self.walk_until = now + self.walk_seconds
         self.next_walk = now + self.interval
         self.walks += 1

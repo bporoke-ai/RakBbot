@@ -1665,7 +1665,8 @@ def worker(profile, mode, tutorial=False, stats=False, levelup=False, cbt2=False
                         in_world = server_position is not None or spawn_queued
                         options = spawn_options
                         blocked = frozen is True or bool(tutorial_npc or npc_keys)
-                    ready = (not blocked and not routed and not manual and not manual_control_pending()
+                    approach_busy = routed and not (approach.arrived or approach.failed or approach.manual)
+                    ready = (not blocked and not approach_busy and not manual and not manual_control_pending()
                              and mm["stage"] not in ("menu_requested", "stats_requested")
                              and bot.api.getbotsyncstate() == "onfoot"
                              and bot.api.getbottargetposition() is None)
