@@ -8,7 +8,7 @@ from unittest.mock import Mock, patch
 
 from story_actions import StoryActions, active_dialog, dialog_choice, named_inventory_item
 from story_interfaces import StoryMenus
-from story_kiosk import COUNTER_ROTATION, KioskRun, PATH, START, decode_food_rows, kiosk_target
+from story_kiosk import COUNTER_ROTATION, KIOSK_GUIDE_INTERFACE, KioskRun, PATH, START, decode_food_rows, kiosk_target
 from tutorial import slava_map_target, slava_interaction_ready
 from story_log import format_story_log
 from story_guard import MILESTONES, StoryGuard
@@ -186,6 +186,51 @@ class KioskTests(unittest.TestCase):
         self.run_state.receive({"o": 1, "items": FOOD})
         self.tick()
         self.api.setbotfood.assert_called_once_with(42)
+
+    def test_guide_interface_is_closed_before_food_request(self):
+        self.api.close_interface.return_value = True
+        self.run_state.receive_guide({"o": 1, "id": 29})
+        self.tick()
+        self.api.close_interface.assert_called_once_with(KIOSK_GUIDE_INTERFACE)
+        self.api.setbotfood.assert_not_called()
+        self.run_state.receive_guide({"o": 1, "id": 29})
+        self.run_state.receive({"o": 1, "items": FOOD})
+        self.tick()
+        self.api.close_interface.assert_called_once_with(KIOSK_GUIDE_INTERFACE)
+        self.api.setbotfood.assert_called_once_with(42)
+
+    def test_after_guide_wait_then_repeat_pickup_interaction_once(self):
+        pos = (10, 5, 0)
+        self.api.getbotposition.return_value = pos
+        checkpoint = (*pos, 2)
+        self.api.getallpickups.return_value = {2049: dict(x=10, y=5, z=0, model_id=19132, spawn_type=23)}
+        self.run_state.approach(self.api, {}, [], checkpoint, True, 1)
+        self.run_state.approach(self.api, {}, [], checkpoint, True, 2)
+        self.run_state.receive_guide({"o": 1, "id": 29})
+        with patch("time.monotonic", return_value=3):
+            self.actions.tick_kiosk(self.api, self.run_state, {}, [], checkpoint, False)
+        self.api.close_interface.assert_called_once_with(87)
+        with patch("time.monotonic", return_value=5):
+            self.actions.tick_kiosk(self.api, self.run_state, {}, [], checkpoint, True)
+        self.api.pickup_interact.assert_called_once_with(2049)
+        for now in (6, 7, 8, 9):
+            with patch("time.monotonic", return_value=now):
+                self.actions.tick_kiosk(self.api, self.run_state, {}, [], checkpoint, True)
+        self.assertEqual([call.args for call in self.api.pickup_interact.call_args_list],
+                         [(2049,), (2049,)])
+        self.api.close_interface.assert_called_once_with(87)
+        self.api.SendPickup.assert_not_called()
+        self.api.setbotfood.assert_not_called()
+
+    def test_no_guide_action_on_invalid_or_previously_closed_popup(self):
+        for data in ({"o": 1}, {"o": 1, "id": True}, {"o": 1, "id": {}}, {"c": 1}):
+            self.run_state.receive_guide(data)
+            self.tick(blocked=True)
+            self.tick()
+        self.run_state.receive_guide({"o": 1, "id": 111})
+        self.run_state.receive_guide({"c": 1})
+        self.tick()
+        self.api.close_interface.assert_not_called()
 
     def test_late_live_pickup_after_unanswered_button(self):
         pos = (10, 5, 0)

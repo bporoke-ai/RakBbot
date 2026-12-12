@@ -13,6 +13,10 @@ MAX_REQUESTS = 4
 ARRIVAL = 0.35
 COUNTER_ARRIVAL = 0.15
 PICKUP_ALIGNMENT = 0.8
+# Observed at the kiosk step with {"o": 1, "id": ...}. The video shows a guide here.
+KIOSK_GUIDE_INTERFACE = 87
+GUIDE_MENU_WAIT = 3.0
+GUIDE_ID = re.compile(r"[A-Za-z0-9_.-]{1,48}")
 
 # Player positions in 1000163617.mp4, 00:10–00:15. Only this spawn has a recorded kiosk.
 START = (2748.46, -2442.06, 21.81)
@@ -191,6 +195,9 @@ class KioskRun:
         self.menu_packets = 0
         self.menu_events = 0
         self.food_hint = None
+        self.guide_id = None
+        self.guide_open = False
+        self.retry_after_guide = False
         self.target_status = None
         self.move_id = self.destination = None
         self.standing_at = None
@@ -264,6 +271,33 @@ class KioskRun:
         else:
             self.food_hint = None
 
+    def receive_guide(self, data):
+        if data.get("c") == 1 and data.get("o") != 1 and self.guide_open:
+            self.guide_open = False
+            self.generation += 1
+            return f"Киоск · игра закрыла подсказку {KIOSK_GUIDE_INTERFACE}"
+        if data.get("o") != 1 or set(data) != {"o", "id"}:
+            return None
+        guide_id = data["id"]
+        if not (type(guide_id) is int and 0 <= guide_id <= 2**31 - 1
+                or isinstance(guide_id, str) and GUIDE_ID.fullmatch(guide_id)):
+            return None
+        if self.guide_open and self.guide_id == guide_id:
+            return None
+        self.guide_open = True
+        self.guide_id = guide_id
+        self.generation += 1
+        return f"Киоск · получена подсказка {KIOSK_GUIDE_INTERFACE}, ID {guide_id}"
+
+    def dismiss_guide(self, api, now):
+        if not self.guide_open:
+            return False
+        result = api.close_interface(KIOSK_GUIDE_INTERFACE)
+        if result is not False:
+            self.next_try = now + GUIDE_MENU_WAIT
+            self.retry_after_guide = True
+        return result
+
     def stop(self, api):
         if self.move_id is not None:
             api.StopMoveToCoord(movement_id=self.move_id)
@@ -327,7 +361,7 @@ class KioskRun:
                 target = PATH[self.path_index]
                 arrival = threshold
                 source = f"точка {self.path_index+1}/{len(PATH)}"
-            elif pickup is None or (("interact", pickup) not in self.requests
+            elif pickup is None or ((self.retry_after_guide or ("interact", pickup) not in self.requests)
                                     and math.dist(target[:2], PATH[-1][:2]) <= 0.6
                                     and abs(target[2] - PATH[-1][2]) <= 1.5):
                 target = PATH[-1]
@@ -365,6 +399,9 @@ class KioskRun:
         # Send the button event with the pickup the server just streamed.
         # If needed, also try the ordinary pickup event at this same point.
         options = [("interact", pickup), ("pickup", pickup)] if pickup is not None else []
+        interaction_id = pickup if pickup is not None else 18
+        if self.retry_after_guide and ("interact", interaction_id) in self.requests:
+            options.insert(0, ("interact_after_guide", interaction_id))
         options.append(("interact", 18))
         for action, pickup_id in options:
             request = (action, pickup_id)
@@ -374,7 +411,13 @@ class KioskRun:
             if pickup is not None:
                 self.last_pickup = pickup
             self.next_try = now + MENU_TIMEOUT
-            label = "взаимодействие" if action == "interact" else "вход в точку"
+            if action == "interact_after_guide":
+                label = "повторное взаимодействие после подсказки"
+                action = "interact"
+            else:
+                label = "взаимодействие" if action == "interact" else "вход в точку"
+            if action == "interact":
+                self.retry_after_guide = False
             self.last_request = f"{label} ID {pickup_id}, XYZ {tuple(round(v, 2) for v in pos)}"
             if self.watch_request:
                 self.watch_request(action, pickup_id)

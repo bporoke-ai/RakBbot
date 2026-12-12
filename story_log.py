@@ -56,7 +56,7 @@ def format_story_log(number, info, details, alive, compact=False):
                 if not name.startswith("kiosk_"):
                     continue
                 _, method, pickup_id = name.split("_", 2)
-                action = "Вход в точку" if method == "pickup" else "Взаимодействие"
+                action = {"pickup": "Вход в точку", "guide": "Закрытие подсказки"}.get(method, "Взаимодействие")
                 if request.get("ack_at"):
                     result = "доставка подтверждена"
                 elif request.get("transport_at"):

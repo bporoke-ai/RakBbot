@@ -9,7 +9,7 @@ from pathlib import Path
 from story_guard import skip_label, task_key
 from story_gps import LiveGPSDriver
 from story_mine import MineController
-from story_kiosk import HINT_BUTTONS, PRICE, food_choice, food_dialog_row
+from story_kiosk import HINT_BUTTONS, KIOSK_GUIDE_INTERFACE, PRICE, food_choice, food_dialog_row
 from story_interfaces import MenuControls
 
 BUY_TASKS = {"medkit_buy": ("аптечка",),
@@ -373,7 +373,9 @@ class StoryActions:
         now = time.monotonic()
         dialog = api.GetDialog()
         hint = run.food_hint
-        if blocked or self.pending_dialog(dialog) or run.open or run.closed or hint or "food_buy" in self.sent:
+        guide_pending = run.guide_open and "kiosk_guide_close" not in self.sent
+        if (blocked or self.pending_dialog(dialog) or run.open or run.closed or hint or guide_pending
+                or "food_buy" in self.sent):
             run.stop(api)
         if generation != run.generation or (current and not current()):
             return None
@@ -384,6 +386,9 @@ class StoryActions:
             self.status = "Киоск · жду завершения диалога NPC"
         elif self.pending_dialog(dialog):
             self.tick_dialog(api, "kiosk", dialog)
+        elif guide_pending:
+            self._once("kiosk_guide_close", lambda: run.dismiss_guide(api, now),
+                       f"Киоск · закрытие подсказки {KIOSK_GUIDE_INTERFACE}")
         elif hint and hint == run.food_hint and "food_hint" not in self.sent:
             hint_type, hint_id, button = hint
             self._once("food_hint", lambda: api.send_notification_response(

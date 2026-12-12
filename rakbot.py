@@ -19,7 +19,7 @@ from levelup import LevelUpWalker
 from story_guard import StoryGuard, skip_label
 from story_actions import StoryActions, foreman_answer, ITEM_TASKS, BUY_TASKS
 from story_interfaces import StoryMenus
-from story_kiosk import KioskRun, START as KIOSK_START, decode_food_rows
+from story_kiosk import KIOSK_GUIDE_INTERFACE, KioskRun, START as KIOSK_START, decode_food_rows
 from story_gps import GPSFeed, DRIVE_TASKS
 from story_mine_adapter import MineAdapter
 from slava_routes import APPROACH_TASK, SpawnApproach
@@ -661,11 +661,19 @@ def worker(profile, mode, tutorial=False, stats=False, levelup=False, cbt2=False
                 menus.receive(interface_id, data, InterfaceID)
             if kiosk_run is not None and interface_id == InterfaceID.NOTIFICATION:
                 kiosk_run.receive_notification(data)
+            if kiosk_run is not None and interface_id == KIOSK_GUIDE_INTERFACE:
+                guide_event = kiosk_run.receive_guide(data)
+                if guide_event:
+                    tutorial_trace.append(clean(guide_event))
+                if guide_event or (kiosk_run.guide_open and set(data) == {"o", "id"}
+                                   and data["o"] == 1 and data["id"] == kiosk_run.guide_id):
+                    names[interface_id] = "Подсказка у киоска"
             if kiosk_run is not None and interface_id == InterfaceID.SHOP_FOOD:
                 kiosk_run.receive(data)
                 if kiosk_run.open:
                     tutorial_walk_attempted = True
-                    tutorial_walk_state = "kiosk_menu_open"
+                    if tutorial_walk_state != "manual_stage":
+                        tutorial_walk_state = "kiosk_menu_open"
                     rows = kiosk_run.rows
                     tutorial_trace.append("Киоск · " + (f"получено строк меню {len(rows)}" if rows is not None
                                            else "получено меню без списка блюд"))
@@ -675,10 +683,12 @@ def worker(profile, mode, tutorial=False, stats=False, levelup=False, cbt2=False
                 last_dialog = api.GetDialog()
                 if isinstance(last_dialog, dict):
                     story_actions.answered_dialog = dict(last_dialog)
-            if interface_id in (InterfaceID.QUEST_TASK, InterfaceID.CINEMATIC,
+            if ((interface_id == KIOSK_GUIDE_INTERFACE and interface_id in names)
+                    or interface_id in (InterfaceID.QUEST_TASK, InterfaceID.CINEMATIC,
                                 InterfaceID.DIALOG_MENU, InterfaceID.NPC_DIALOG,
-                                InterfaceID.DIALOG_NPC) or (tutorial and interface_id in (InterfaceID.SHOP_FOOD, InterfaceID.REWARD,
-                                                                                         InterfaceID.NOTIFICATION, InterfaceID.CALL_NOTIFICATION)):
+                                InterfaceID.DIALOG_NPC)
+                    or (tutorial and interface_id in (InterfaceID.SHOP_FOOD, InterfaceID.REWARD,
+                                                      InterfaceID.NOTIFICATION, InterfaceID.CALL_NOTIFICATION))):
                 payload = json.dumps(safe_interface_value(data), ensure_ascii=False, separators=(",", ":"))
                 if len(payload) > 2400:
                     payload = payload[:2400] + " … [сокращено]"
@@ -1216,6 +1226,7 @@ def worker(profile, mode, tutorial=False, stats=False, levelup=False, cbt2=False
             transport_diagnostics.attach(bot.session.protocol, {
                 PacketBuilder.rpc_build("picked_up_interact", 18): "interaction",
                 build_json_packet(InterfaceID.CINEMATIC, {"t": 1}): "cinematic_stop",
+                build_json_packet(KIOSK_GUIDE_INTERFACE, {"c": 1}): "kiosk_guide_87",
             })
         original_handle = bot.session.registration.handle
 
