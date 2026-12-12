@@ -32,6 +32,7 @@ class StoryGuard:
         if self.index == -1:
             if key == task_key(MILESTONES[0]["task"]):
                 self.index = 0
+                self.unmapped = None
             else:
                 self.unmapped = key
             return

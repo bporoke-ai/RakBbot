@@ -987,7 +987,7 @@ def levelup_board(shared, infos, ip, port):
             level = stat_level(details)
             if info.get("story"):
                 text = "сюжет: " + str(details.get("tutorial_task") or "ожидает начало")[:100]
-                text += " [" + str(details.get("tutorial") or "ожидание") + "]"
+                text += " [" + str(details.get("spawn_approach") or details.get("tutorial") or "ожидание")[:80] + "]"
             else:
                 text = f"прогулок {walker.get('walks', 0)}, {nxt}" + (f", ур. {level}" if level else "")
         else:
@@ -1299,7 +1299,9 @@ def tutorial_summary(details, enabled):
         "waiting_button": "⏳ Ожидание кнопки пропуска",
     }
     character = details.get("character") or {}
-    if state == "walk_started":
+    if details.get("spawn_approach"):
+        action = str(details["spawn_approach"])[:250]
+    elif state == "walk_started":
         action = ("🚶 Движется к цели" if character.get("target") is not None else
                   "⏳ Движение остановилось, ждём игровое событие")
     else:
@@ -1316,7 +1318,7 @@ def tutorial_summary(details, enabled):
             lines.append("⚠️ Неизвестный этап, автоматические действия приостановлены")
 
     lines.append("Этап: " + action)
-    if details.get("story_action_status"):
+    if details.get("story_action_status") and details["story_action_status"] != action:
         lines.append("Действие LevelUP: " + str(details["story_action_status"])[:250])
     trace = details.get("tutorial_trace") or []
     if enabled and trace:

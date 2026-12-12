@@ -20,8 +20,9 @@ from story_guard import StoryGuard, skip_label
 from story_actions import StoryActions, active_dialog, foreman_answer, ITEM_TASKS
 from story_gps import GPSFeed, DRIVE_TASKS
 from story_mine_adapter import MineAdapter
+from slava_routes import APPROACH_TASK, SpawnApproach
 from tutorial import (WALK_TASKS, normalize, npc_answer, walk_target,
-                      slava_map_target, slava_interaction_ready, kiosk_marker)
+                      slava_map_target, slava_interaction_ready, is_slava_label, kiosk_marker)
 
 ROOT = Path(__file__).resolve().parent
 DATA = ROOT / ".bbot"
@@ -151,9 +152,10 @@ def slava_dialog_allows_interaction(dialog):
                     for field in ("dialog_title", "dialog_info", "dialog_button1", "dialog_button2")))
 
 
-def slava_interaction_diagnostics(task, character, icons, labels, frozen, stage, attempted, npc_pending):
+def slava_interaction_diagnostics(task, character, icons, labels, frozen, stage, attempted, npc_pending,
+                                  approach=None):
     """Report readiness from the latest snapshot without changing the action."""
-    if normalize(task) != "подойти к дяде славе" or not character:
+    if normalize(task) != APPROACH_TASK or not character:
         return None
     dialog = character.get("dialog") or {}
     dialog_id = dialog.get("dialog_id")
@@ -165,7 +167,9 @@ def slava_interaction_diagnostics(task, character, icons, labels, frozen, stage,
         "target": character.get("target") is None,
         "already_attempted": not attempted,
         "dialog_id": slava_dialog_allows_interaction(dialog),
-        "npc_distance_or_label": slava_interaction_ready(task, icons, labels, character.get("position")),
+        "route": not approach or approach.allow_fallback or approach.ready,
+        "npc_distance_or_label": slava_interaction_ready(
+            task, icons, labels, character.get("position"), approach.goal if approach else None),
     }
     return {
         "stage": stage,
@@ -238,6 +242,9 @@ def worker(profile, mode, tutorial=False, stats=False, levelup=False, cbt2=False
     lock = Lock()
     spawn_options = None
     spawn_queued = False
+    spawn_number = 0
+    received_task = False
+    approach = SpawnApproach() if tutorial else None
     server_position = None
     auth_block = None
     server_queue = False
@@ -531,14 +538,19 @@ def worker(profile, mode, tutorial=False, stats=False, levelup=False, cbt2=False
 
     @emitter.on("onQuestTask", sync=True)
     def on_quest(api, text):
-        nonlocal tutorial_seen, tutorial_quest_active, tutorial_task
-        nonlocal tutorial_walk_attempted, tutorial_walk_state
+        nonlocal tutorial_seen, tutorial_quest_active, tutorial_task, received_task
+        nonlocal tutorial_walk_attempted, tutorial_walk_state, next_label_scan
         nonlocal story_started, tutorial_interaction_attempted, tutorial_last_point, tutorial_npc_answered
         set_screen("Задание", text)
         with lock:
             task = clean(text)
+            if normalize(task):
+                received_task = True
             if tutorial and normalize(task) != normalize(tutorial_task):
                 tutorial_trace.append("Задание: " + task)
+                if normalize(task) == APPROACH_TASK:
+                    next_label_scan = 0.0
+                    nearby_labels.clear()
                 tutorial_walk_attempted = False
                 tutorial_walk_state = "waiting_checkpoint"
                 tutorial_interaction_attempted = False
@@ -554,11 +566,11 @@ def worker(profile, mode, tutorial=False, stats=False, levelup=False, cbt2=False
                 elif story_guard.unmapped:
                     tutorial_walk_state = "story_unknown_task"
             if story_mode and not story_started:
-                story_started = normalize(task) == "подойти к дяде славе"
+                story_started = normalize(task) == APPROACH_TASK
                 if not story_started:
                     tutorial_walk_state = "start_required"
             tutorial_task = task
-            tutorial_quest_active = " ".join(str(text).casefold().split()) == "подойти к дяде славе"
+            tutorial_quest_active = " ".join(str(text).casefold().split()) == APPROACH_TASK
             if tutorial_quest_active:
                 tutorial_seen = True
 
@@ -742,10 +754,19 @@ def worker(profile, mode, tutorial=False, stats=False, levelup=False, cbt2=False
 
     @emitter.on("onSpawn", sync=True)
     def on_spawn(api):
-        nonlocal spawn_queued, spawn_options
+        nonlocal spawn_queued, spawn_options, spawn_number, nearby_labels, next_label_scan
+        nonlocal tutorial_walk_attempted, tutorial_walk_state, tutorial_last_point, tutorial_interaction_attempted
         with lock:
+            spawn_number += 1
             spawn_queued = True
             spawn_options = None
+            if tutorial:
+                nearby_labels = []
+                next_label_scan = 0.0
+                if normalize(tutorial_task) == APPROACH_TASK:
+                    tutorial_walk_attempted = tutorial_interaction_attempted = False
+                    tutorial_walk_state = "waiting_checkpoint"
+                    tutorial_last_point = None
             note("Движок отправил RPC_SPAWN и запустил синхронизацию")
 
     @emitter.on("OnSetPosition", sync=True)
@@ -779,7 +800,7 @@ def worker(profile, mode, tutorial=False, stats=False, levelup=False, cbt2=False
         nonlocal tutorial_last_point, tutorial_npc, tutorial_npc_answered
         nonlocal frozen, checkpoint, inventory, character, control_result, players_view
         nonlocal race_checkpoint, nearby_labels, nearby_pickups, pickup_scan, next_label_scan, world_seen
-        nonlocal story_disconnected
+        nonlocal story_disconnected, received_task
         with lock:
             if story_mode:
                 story_disconnected = True
@@ -787,6 +808,7 @@ def worker(profile, mode, tutorial=False, stats=False, levelup=False, cbt2=False
                 mine_adapter.disconnect()
                 story_gps_feed.enter(None)
             world_seen = False
+            received_task = False
             if walker is not None:
                 walker.reset()
             frozen = checkpoint = inventory = character = control_result = players_view = None
@@ -837,6 +859,62 @@ def worker(profile, mode, tutorial=False, stats=False, levelup=False, cbt2=False
             return json.loads(control_request.read_text()).get("action") != "scheduled_chat"
         except (OSError, ValueError, AttributeError):
             return True
+
+    def update_approach(api, auth_state, manual):
+        """Only a fresh spawn may move before a task. It cannot unlock story actions."""
+        nonlocal tutorial_walk_attempted, tutorial_walk_state, next_label_scan
+        with lock:
+            generation = spawn_number
+            task_at_start = normalize(tutorial_task)
+            first = (task_at_start == APPROACH_TASK
+                     and (not story_mode or (story_started and story_guard.allowed)))
+            before_task = spawn_queued and not received_task and not tutorial_task
+            enabled = not story_disconnected and (first or before_task)
+            pause = None
+            if (auth_state not in ("authenticated", "submitted") or spawn_options is not None
+                    or not (spawn_queued or server_position is not None)):
+                pause = "Жду появления в игре"
+            elif tutorial_npc or npc_keys:
+                pause = "Открыт диалог NPC"
+            elif tutorial_walk_state == "npc_answered":
+                pause = "Ответ отправлен, жду новое задание"
+            elif tutorial_interaction_attempted:
+                pause = ("Ошибка взаимодействия" if tutorial_walk_state == "interaction_failed"
+                         else "Взаимодействие отправлено, жду диалог")
+            elif frozen is True:
+                pause = "Управление заблокировано сервером"
+            manual = manual or tutorial_walk_state == "manual_stage"
+        if enabled and not pause:
+            scene = transport_diagnostics.snapshot()["cinematic_events"]
+            if scene.get("opened_at") and not scene.get("closed_event_at"):
+                pause = "Идёт катсцена"
+            elif not slava_dialog_allows_interaction(api.GetDialog()):
+                pause = "Открыт диалог"
+
+        # MoveToCoord and StopMoveToCoord can call on_move_end synchronously.
+        arrived = approach.arrived
+        line = approach.tick(api, spawn=generation, enabled=enabled, manual=manual, pause=pause)
+        with lock:
+            if generation != spawn_number or task_at_start != normalize(tutorial_task):
+                # The event thread has already reset the new stage's flags.
+                return True
+            if line:
+                tutorial_trace.append(line)
+            if approach.arrived and not arrived:
+                nearby_labels.clear()
+                next_label_scan = 0.0
+            if (approach.route and tutorial_walk_state in
+                    ("waiting_checkpoint", "walk_started", "walk_failed")):
+                tutorial_walk_attempted = True
+                if approach.failed:
+                    tutorial_walk_state = "walk_failed"
+                elif approach.manual:
+                    tutorial_walk_state = "manual_stage"
+                elif approach.move_id is not None or approach.arrived:
+                    tutorial_walk_state = "walk_started"
+        # A recorded route owns the entire approach, including gaps between
+        # points. Otherwise keep the original checkpoint / map marker fallback.
+        return first and not approach.allow_fallback
 
     def execute_control(api, auth_state):
         nonlocal control_result, players_view
@@ -979,14 +1057,31 @@ def worker(profile, mode, tutorial=False, stats=False, levelup=False, cbt2=False
 
     last_report = None
     last_state = None
+    last_approach = None
     last_snapshot_at = 0.0
     state_path = status.with_name("state.json")
 
     def report(state):
-        nonlocal last_report, last_state, last_snapshot_at, world_seen
+        nonlocal last_report, last_state, last_snapshot_at, world_seen, last_approach
         now = time.monotonic()
+        approach_status = approach.status if approach else None
         with lock:
-            if state in ("authenticated", "submitted") and server_position is not None and tutorial_task:
+            if approach and approach.ready:
+                prefix = f"Спавн {approach.route.number} · "
+                if tutorial_npc:
+                    approach_status = prefix + "Открыт диалог NPC"
+                elif tutorial_interaction_attempted:
+                    approach_status = prefix + ("Ошибка взаимодействия" if tutorial_walk_state == "interaction_failed"
+                                                else "Взаимодействие отправлено, жду диалог")
+                elif not tutorial_task:
+                    approach_status = prefix + "У точки Дяди Славы, жду задание"
+                elif frozen is not False:
+                    approach_status = prefix + "У точки Дяди Славы, жду разрешения на управление"
+                elif not slava_interaction_ready(tutorial_task, map_icons, nearby_labels,
+                                                  (character or {}).get("position"), approach.goal):
+                    approach_status = prefix + "У точки Дяди Славы, жду именную надпись NPC"
+            if (state in ("authenticated", "submitted") and tutorial_task
+                    and (server_position is not None or (spawn_queued and approach and approach.route))):
                 world_seen = True
             in_world = state in ("authenticated", "submitted") and world_seen
         summary = (state, in_world)
@@ -996,21 +1091,23 @@ def worker(profile, mode, tutorial=False, stats=False, levelup=False, cbt2=False
             state_tmp.write_text(json.dumps({"state": state, "in_world": in_world}, separators=(",", ":")))
             state_tmp.replace(state_path)
             last_state = summary
-        elif now - last_snapshot_at < (5.0 if walker is not None else 3.0):
+        elif approach_status == last_approach and now - last_snapshot_at < (5.0 if walker is not None else 3.0):
             return
+        last_approach = approach_status
         last_snapshot_at = now
         tmp = status.with_suffix(".tmp")
         with lock:
             details = {"state": state, "in_world": in_world, "failure": last_failure, "spawn_options": spawn_options,
                        "tutorial_task": tutorial_task if tutorial else None,
                        "story_progress": story_guard.snapshot() if story_mode else None,
-                       "story_action_status": story_actions.status if story_mode else None,
+                       "spawn_approach": approach_status,
+                       "story_action_status": (approach_status or story_actions.status) if story_mode else None,
                        "story_gps": story_gps_feed.snapshot() if story_mode else None,
                        "tutorial_trace": list(tutorial_trace) if tutorial else [],
                        "tutorial_transport": transport_diagnostics.snapshot() if tutorial else None,
                        "tutorial_interaction_check": slava_interaction_diagnostics(
                            tutorial_task, character, map_icons, nearby_labels, frozen, tutorial_walk_state,
-                           tutorial_interaction_attempted, bool(npc_keys or tutorial_npc)
+                           tutorial_interaction_attempted, bool(npc_keys or tutorial_npc), approach
                        ) if tutorial else None,
                        "tutorial": ((tutorial_walk_state if tutorial_walk_attempted or (story_mode and not story_started and tutorial_task) else
                                      "waiting_checkpoint" if normalize(tutorial_task) in WALK_TASKS else
@@ -1189,7 +1286,9 @@ def worker(profile, mode, tutorial=False, stats=False, levelup=False, cbt2=False
                         except Exception as exc:
                             with lock:
                                 note("Пролог: ошибка подтверждения (" + type(exc).__name__ + ")")
-                if tutorial and manual_control_pending():
+                manual = tutorial and manual_control_pending()
+                routed = tutorial and update_approach(bot.api, auth_state, manual)
+                if manual:
                     # Manual control takes priority for this stage; no automatic retry.
                     with lock:
                         if tutorial_task:
@@ -1219,7 +1318,7 @@ def worker(profile, mode, tutorial=False, stats=False, levelup=False, cbt2=False
                                 and tutorial_walk_state in ("waiting_checkpoint", "walk_started")):
                             kiosk = kiosk_marker(task, map_icons, bot.api.getallpickups())
                         source = "Checkpoint"
-                        if (not tutorial_walk_attempted and not npc_keys and not npc
+                        if (not routed and not tutorial_walk_attempted and not npc_keys and not npc
                                 and not (story_mode and story_guard.snapshot()["stage_id"] == "uniform"
                                          and "dialog" in story_actions.sent_by_stage.get("uniform", set()))):
                             position = bot.api.getbotposition()
@@ -1239,12 +1338,14 @@ def worker(profile, mode, tutorial=False, stats=False, levelup=False, cbt2=False
                             point = None
                         interact = (not respond and not npc_keys and not npc
                                     and tutorial_walk_state in ("waiting_checkpoint", "walk_started")
+                                    and (not routed or approach.ready)
                                     and frozen is False
                                     and bot.api.getbotsyncstate() == "onfoot"
                                     and bot.api.getbottargetposition() is None
                                     and not tutorial_interaction_attempted
                                     and slava_dialog_allows_interaction(bot.api.GetDialog())
-                                    and slava_interaction_ready(task, map_icons, nearby_labels, bot.api.getbotposition()))
+                                    and slava_interaction_ready(task, map_icons, nearby_labels,
+                                                                bot.api.getbotposition(), approach.goal))
                         if interact:
                             tutorial_interaction_attempted = True
                             tutorial_walk_attempted = True
@@ -1454,7 +1555,8 @@ def worker(profile, mode, tutorial=False, stats=False, levelup=False, cbt2=False
                     "dialog": safe_interface_value(dialog) if dialog else None,
                 }
                 if tutorial and time.monotonic() >= next_label_scan:
-                    next_label_scan = time.monotonic() + 5.0
+                    scanning_slava = normalize(tutorial_task) in (APPROACH_TASK, "вернуться к дяде славе")
+                    next_label_scan = time.monotonic() + (1.0 if scanning_slava and not tutorial_interaction_attempted else 5.0)
                     position = character["position"]
                     labels = []
                     try:
@@ -1466,7 +1568,9 @@ def worker(profile, mode, tutorial=False, stats=False, levelup=False, cbt2=False
                             if distance <= 100:
                                 labels.append({"id": label_id, "text": clean(label.get("text"))[:120],
                                                "position": [round(v, 2) for v in point], "distance": round(distance, 1)})
-                        labels = sorted(labels, key=lambda item: item["distance"])[:10]
+                        labels.sort(key=lambda item: (scanning_slava and not is_slava_label(item["text"]),
+                                                      item["distance"]))
+                        labels = labels[:10]
                         with lock:
                             old = {item["id"] for item in nearby_labels}
                             for item in labels:
@@ -1474,7 +1578,9 @@ def worker(profile, mode, tutorial=False, stats=False, levelup=False, cbt2=False
                                     tutorial_trace.append(f"3D label {item['id']}: {item['text']} {item['position']}")
                             nearby_labels = labels
                     except (ValueError, TypeError, KeyError, RuntimeError):
-                        pass
+                        if scanning_slava:
+                            with lock:
+                                nearby_labels = []
                     try:
                         pickups = []
                         all_pickups = api.getallpickups()
@@ -1503,7 +1609,8 @@ def worker(profile, mode, tutorial=False, stats=False, levelup=False, cbt2=False
                          and story_guard.snapshot()["stage_id"] == "uniform"
                          and "dialog" in story_actions.sent_by_stage.get("uniform", set())
                          and (mine_adapter.matches(bot.api) or callable(getattr(bot.api, "get_story_mine_state", None))))
-            time.sleep(0.05 if mine_poll else 0.1 if walker is not None and walker.walking else 1)
+            moving = (walker is not None and walker.walking) or (approach and approach.move_id is not None)
+            time.sleep(0.05 if mine_poll else 0.1 if moving else 1)
         report("stopped")
         return 0
     except Exception as exc:
