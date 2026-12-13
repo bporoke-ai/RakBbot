@@ -263,10 +263,14 @@ class StoryActions:
     def disconnect(self):
         self.disconnected = True
 
-    def _once(self, key, action, label):
+    def _once(self, key, action, label, *, dialog_hint=False):
         if key in self.sent:
             return None
         self.sent.add(key) # no repeated purchase even if outcome is uncertain
+        observer = getattr(self, "analysis", None) if key in ("food_hint", "kiosk_guide_close") else None
+        channel = "food_hint_dialog" if dialog_hint else key
+        if observer is not None:
+            observer.action(channel, "start")
         try:
             if key == "food_buy" and self.order_file is not None:
                 # Reserve before handing off to the game. A transport error may
@@ -277,9 +281,13 @@ class StoryActions:
                     self.status = "Киоск · ранее уже был запрос, проверьте покупку в игре"
                     return self.status
             result = action()
+            if observer is not None:
+                observer.action(channel, "fail" if result is False else "ok")
             if key == "food_buy" and result is False and self.order_file is not None:
                 self.order_file.unlink(missing_ok=True)
         except Exception as exc:
+            if observer is not None:
+                observer.action(channel, "fail")
             self.status = label+" · ошибка "+type(exc).__name__+", повтор отключён"
             return self.status
         self.status = label+(" · запрос отклонён, повтор отключён" if result is False
@@ -314,7 +322,7 @@ class StoryActions:
             if result is not False:
                 self.answered_dialog = dict(dialog)
             return result
-        return self._once(key, respond, label)
+        return self._once(key, respond, label, dialog_hint=(key == "food_hint"))
 
     def tick_shop(self, api, stage, labels, position, ready):
         if self.disconnected or stage not in BUY_TASKS or not ready or not valid_point(position):

@@ -15,6 +15,7 @@ from tempfile import TemporaryDirectory
 from urllib.request import urlopen
 from zipfile import ZipFile
 from game_interaction import CONTEXT_INTERACTION, InteractionReply, nearby_interaction_points
+from rpc_analysis import Analysis
 from transport_diagnostics import TutorialTransportDiagnostics
 from levelup import LevelUpWalker
 from story_guard import StoryGuard, skip_label
@@ -258,6 +259,9 @@ def worker(profile, mode, tutorial=False, stats=False, levelup=False, cbt2=False
     interface_events = deque(maxlen=20)
     interaction_events = deque(maxlen=20)
     interaction_reply = InteractionReply()
+    analysis = Analysis() if tutorial else None
+    if analysis is not None:
+        story_actions.analysis = analysis
     private_interfaces = {InterfaceID.AUTH, InterfaceID.SPAWN_SELECT, getattr(InterfaceID, "PASSWORD", 50)}
     background_interfaces = {InterfaceID.QUEST_TASK, InterfaceID.NOTIFICATION, InterfaceID.CALL_NOTIFICATION,
                              InterfaceID.CINEMATIC}
@@ -396,9 +400,13 @@ def worker(profile, mode, tutorial=False, stats=False, levelup=False, cbt2=False
                 interaction_reply.observe("game_text", style, "сообщение", clean(text)[:120], menu=False)
             if kiosk_run is not None:
                 kiosk_run.receive_food_notice(text)
+                if analysis is not None and kiosk_run.food_notice_at is not None:
+                    analysis.offer_seen()
 
     @emitter.on("onShowDialog", sync=True)
     def on_dialog(api, dialog_id, style, title, info, button1, button2):
+        if analysis is not None:
+            analysis.dialog(dialog_id, style, title)
         set_screen("Диалог", f"{title or ''}\n{info or ''}", (button1, button2))
         with lock:
             if dialog_id not in (None, -1, 65535) and (title or info or button1 or button2):
@@ -561,13 +569,18 @@ def worker(profile, mode, tutorial=False, stats=False, levelup=False, cbt2=False
     def send_interaction(api, target, source, method="interact", nearby=()):
         with lock:
             request_record = interaction_reply.start(target, source, method, nearby)
+            ticket = analysis.begin(source, method, target) if analysis is not None else None
         try:
             action = api.SendPickup if method == "pickup" else api.pickup_interact
             if action(target) is False:
                 raise ValueError("Игровой движок отклонил нажатие")
+            if analysis is not None:
+                analysis.finish(ticket, True)
         except Exception:
             with lock:
                 interaction_reply.fail(request_record, "Игровой движок не принял нажатие")
+                if analysis is not None:
+                    analysis.finish(ticket, False)
             raise
 
     def send_kiosk_request(api, action, pickup_id):
@@ -611,6 +624,7 @@ def worker(profile, mode, tutorial=False, stats=False, levelup=False, cbt2=False
                             and task_key == "вернуться к дяде славе"):
                         slava_stand = KIOSK_START
                     kiosk_run = KioskRun(slava_stand, send_kiosk_request) if task_key == KIOSK_TASK else None
+                    analysis.quest(kiosk_run is not None)
                 last_task_key = task_key
                 if task_key != APPROACH_TASK:
                     approach_after_scene = False
@@ -668,6 +682,8 @@ def worker(profile, mode, tutorial=False, stats=False, levelup=False, cbt2=False
 
     @emitter.on("onReceiveRPC", sync=True)
     def on_unknown_rpc(api, rpc_id, payload):
+        if analysis is not None and type(rpc_id) is int and isinstance(payload, (bytes, bytearray, memoryview)):
+            analysis.rpc(rpc_id, len(payload), rpc_id in RPC_PARSERS)
         if not tutorial or type(rpc_id) is not int or rpc_id in RPC_PARSERS:
             return
         with lock:
@@ -698,6 +714,8 @@ def worker(profile, mode, tutorial=False, stats=False, levelup=False, cbt2=False
         if len(payload) < 2:
             return
         interface_id = int.from_bytes(payload[:2], "little")
+        if analysis is not None and interface_id not in private_interfaces:
+            analysis.packet(interface_id, InterfaceID)
         with lock:
             tracking = interaction_reply.active()
             if tracking and interface_id not in private_interfaces:
@@ -760,6 +778,8 @@ def worker(profile, mode, tutorial=False, stats=False, levelup=False, cbt2=False
                                            else "получено меню без списка блюд"))
                 elif kiosk_run.closed:
                     tutorial_trace.append("Киоск · меню закрыто")
+            if analysis is not None and interface_id not in private_interfaces:
+                analysis.ui(interface_id, data, InterfaceID, kiosk_run)
             if tutorial and interface_id == InterfaceID.DIALOG_MENU and data.get("c") == 1 and data.get("o") != 1:
                 last_dialog = api.GetDialog()
                 if isinstance(last_dialog, dict):
@@ -851,6 +871,8 @@ def worker(profile, mode, tutorial=False, stats=False, levelup=False, cbt2=False
             world_seen = False
             arrival_interaction = None
             interaction_reply.reset()
+            if analysis is not None:
+                analysis.reconnect()
             note("INIT_GAME получен: сетевое соединение установлено")
 
     @emitter.on("onReceiveJSON", key=InterfaceID.SPAWN_SELECT, sync=True)
@@ -923,6 +945,8 @@ def worker(profile, mode, tutorial=False, stats=False, levelup=False, cbt2=False
         nonlocal story_disconnected, last_task_key, kiosk_run, slava_stand, arrival_interaction
         with lock:
             kiosk_run = slava_stand = None
+            if analysis is not None:
+                analysis.reconnect()
             interaction_reply.reset()
             arrival_interaction = None
             if story_mode:
@@ -1292,6 +1316,8 @@ def worker(profile, mode, tutorial=False, stats=False, levelup=False, cbt2=False
                                         "confirmed": kiosk_run.guide_close_confirmed}
                                        if kiosk_run is not None and kiosk_run.guide_id is not None else None),
                        "last_interaction": last_interaction,
+                       "rpc_analysis": analysis.snapshot() if analysis is not None else None,
+                       "previous_kiosk": analysis.previous() if analysis is not None else None,
                        "kiosk_menu_events": ([kiosk_run.menu_packets, kiosk_run.menu_events]
                                              if kiosk_run is not None else None),
                        "story_gps": story_gps_feed.snapshot() if story_mode else None,

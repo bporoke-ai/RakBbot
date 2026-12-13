@@ -21,6 +21,7 @@ import registry
 from resources import MIB, memory_budget, launch_headroom
 from proxy_check import local_test, configured_test
 from game_interaction import format_interaction_reply
+from rpc_analysis import format_analysis
 from story_log import story_infos, format_story_log
 
 
@@ -1625,6 +1626,7 @@ def control_keyboard(prefix):
         [("📋 Диалоги", f"b:{prefix}:dialog"), ("👤 Персонаж", f"b:{prefix}:character")],
         [("👥 Игроки", f"b:{prefix}:players"), ("🎒 Инвентарь", f"b:{prefix}:inventory")],
         [("🔧 Интерфейсы", f"b:{prefix}:interfaces")],
+        [("🔎 RPC и Interaction", f"b:{prefix}:analysis")],
         [("↩ К боту", f"b:{prefix}:status"), ("↩ Меню", "menu")],
     ])
 
@@ -1720,6 +1722,13 @@ async def show_control(update, context, number, action):
     character = details.get("character") or {}
     if action == "control":
         await show_screen(update, title + "\nВыберите действие:" + (f"\nПоследний результат: {result}" if result else ""), reply_markup=markup)
+        return
+    if action in ("analysis", "lastkiosk"):
+        buttons = [[("🔄 Обновить", f"b:{prefix}:analysis"), ("↩ Управление", f"b:{prefix}:control")]]
+        if details.get("previous_kiosk") and action == "analysis":
+            buttons.insert(0, [("🗂 Последний киоск", f"b:{prefix}:lastkiosk")])
+        body = format_analysis(details, previous=action == "lastkiosk")
+        await show_long_screen(update, title + " · RPC и Interaction", body, keyboard(buttons))
         return
     if action == "gameui":
         body = format_interaction_reply(details.get("last_interaction"))
@@ -1918,7 +1927,7 @@ async def button_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
         context.args = [parts[2]]
         handler = {"status": status_command, "logs": logs_command, "stop": stop_command}.get(parts[3])
         if parts[3] in ("control", "text", "buttons", "interfaces", "chat", "walk", "walk_interact", "halt",
-                        "coords", "character", "players", "inventory", "dialog", "interact", "gameui") and len(parts) == 4:
+                        "coords", "character", "players", "inventory", "dialog", "interact", "gameui", "analysis", "lastkiosk") and len(parts) == 4:
             await show_control(update, context, parts[2], parts[3])
         elif parts[3] == "storylog" and len(parts) == 4:
             entry = selected_bot(context, context.args)
