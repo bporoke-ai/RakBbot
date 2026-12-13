@@ -4,15 +4,9 @@ import socket
 import struct
 import threading
 import time
-from typing import NamedTuple
 from urllib.parse import unquote, urlsplit
 
 TIMEOUT = 4
-
-
-class ProxyCheck(NamedTuple):
-    ok: bool
-    lines: list[str]
 
 
 def read_exact(sock, size):
@@ -29,7 +23,7 @@ def ipv4_header(address):
     return b"\x00\x00\x00\x01" + socket.inet_aton(address[0]) + struct.pack("!H", address[1])
 
 
-def check_proxy(url, target, payload, validate, *, response_name):
+def check_proxy(url, target, payload, validate):
     lines = []
     stage = "Конфигурация"
     try:
@@ -58,10 +52,8 @@ def check_proxy(url, target, payload, validate, *, response_name):
             stage = "UDP ASSOCIATE"
             tcp.sendall(b"\x05\x03\x00\x01" + b"\x00" * 6)
             version, reply, reserved, atyp = read_exact(tcp, 4)
-            if version != 5 or reserved != 0:
-                raise ValueError()
-            if reply != 0:
-                return ProxyCheck(False, lines + [f"❌ UDP ASSOCIATE: код ответа {reply}"])
+            if version != 5 or reply != 0 or reserved != 0:
+                return lines + [f"❌ UDP ASSOCIATE: код ответа {reply}"]
             if atyp == 1:
                 host = socket.inet_ntoa(read_exact(tcp, 4))
             elif atyp == 3:
@@ -73,25 +65,21 @@ def check_proxy(url, target, payload, validate, *, response_name):
                 raise ValueError()
             if host == "0.0.0.0":
                 host = parsed.hostname
-            lines.append("Прокси принял команду UDP ASSOCIATE")
-            stage = response_name
+            lines.append("✅ UDP ASSOCIATE")
+            stage = "UDP-запрос и ответ"
             with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as udp:
                 udp.settimeout(TIMEOUT)
                 udp.connect((host, port))
                 start = time.monotonic()
-                header = ipv4_header(target)
-                udp.send(header + payload)
+                udp.send(ipv4_header(target) + payload)
                 data = udp.recv(4096)
-                if not data.startswith(header) or not validate(data[len(header):]):
-                    return ProxyCheck(False, lines + [f"❌ {stage} не соответствует запросу"])
+                if len(data) < 10 or data[:10] != ipv4_header(target) or not validate(data[10:]):
+                    raise ValueError()
                 elapsed = (time.monotonic() - start) * 1000
-            lines.append(f"{response_name} получен за {elapsed:.0f} мс")
-            return ProxyCheck(True, lines)
-    except TimeoutError:
-        lines.append(f"❌ {stage}: истекло время ожидания")
-    except (OSError, ValueError) as exc:
+            lines.append(f"✅ UDP-запрос и ответ: {elapsed:.0f} мс")
+    except (OSError, ValueError, UnicodeError) as exc:
         lines.append(f"❌ {stage}: {type(exc).__name__}")
-    return ProxyCheck(False, lines)
+    return lines
 
 
 def local_test():
@@ -132,10 +120,7 @@ def local_test():
         thread = threading.Thread(target=fixture, daemon=True)
         thread.start()
         try:
-            return check_proxy(
-                f"socks5://127.0.0.1:{listener.getsockname()[1]}", target, payload,
-                lambda data: data == payload, response_name="Локальный echo-ответ",
-            )
+            return check_proxy(f"socks5://127.0.0.1:{listener.getsockname()[1]}", target, payload, lambda data: data == payload)
         finally:
             thread.join(timeout=TIMEOUT + 1)
 
@@ -144,14 +129,8 @@ def configured_test(url):
     # Single ordinary DNS query to a public recursive resolver, no game traffic.
     transaction = secrets.token_bytes(2)
     query = transaction + b"\x01\x00\x00\x01\x00\x00\x00\x00\x00\x00\x07example\x03com\x00\x00\x01\x00\x01"
-
-    def matches_query(data):
-        return (len(data) >= len(query) and data[:2] == transaction
-                and data[2] & 0xF8 == 0x80 and data[4:6] == b"\x00\x01"
-                and data[12:len(query)].lower() == query[12:].lower())
-
-    return check_proxy(url, ("1.1.1.1", 53), query, matches_query, response_name="Контрольный DNS-ответ")
+    return check_proxy(url, ("1.1.1.1", 53), query, lambda data: len(data) >= 12 and data[:2] == transaction and bool(data[2] & 0x80))
 
 
 if __name__ == "__main__":
-    print("\n".join(local_test().lines))
+    print("\n".join(local_test()))

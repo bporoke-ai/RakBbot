@@ -1,4 +1,4 @@
-"""Delivery diagnostics for tutorial requests."""
+"""Passive diagnostics for two known tutorial payloads."""
 import time
 from threading import Lock
 
@@ -8,7 +8,6 @@ class TutorialTransportDiagnostics:
         self.lock = Lock()
         self.records = {}
         self.cinematic = {}
-        self.watched = {}
 
     @staticmethod
     def timestamp():
@@ -29,12 +28,6 @@ class TutorialTransportDiagnostics:
         with self.lock:
             self.records.clear()
             self.cinematic.clear()
-            self.watched.clear()
-
-    def watch(self, payload, name):
-        with self.lock:
-            self.watched[payload] = name
-            self.records[name] = {"requested_at": self.timestamp()}
 
     def snapshot(self):
         with self.lock:
@@ -48,8 +41,7 @@ class TutorialTransportDiagnostics:
         def sent(data, meta):
             with self.lock:
                 for entry in meta.get("entries", ()):
-                    payload = entry.get("original_payload")
-                    name = self.watched.get(payload) or payloads.get(payload)
+                    name = payloads.get(entry.get("original_payload"))
                     if name is None:
                         continue
                     number = entry.get("message_number")
